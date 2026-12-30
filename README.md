@@ -81,3 +81,6 @@ runs the render functions of both compilers with the same made-up data, and comp
 
 ## Work on it
 `npm test` runs the tests. The compiler is [compiler/vueloce.mite](compiler/vueloce.mite), written in Mite, a language that is not public yet. The programs in `bin` are made from it with `scripts/build.sh`, on a Mac with Docker.
+
+## License
+[MIT](LICENSE). The compiler follows the rules, and has the lists of tags, of [Vue](https://github.com/vuejs/core), which is MIT too: Copyright (c) 2018-present, Yuxi (Evan) You.

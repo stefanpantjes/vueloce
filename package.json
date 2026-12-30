@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "description": "Faster Vite builds for Vue 3 apps that use the Options API",
+  "license": "MIT",
   "type": "module",
   "exports": {
     ".": {
