@@ -27,7 +27,7 @@ function vlq(n) {
 export function hot(js, id) {
   const key = JSON.stringify(createHash("sha256").update(id).digest("hex").slice(0, 8))
   const at = js.lastIndexOf("export default ")
-  const script = JSON.stringify(createHash("sha256").update(js.slice(0, js.lastIndexOf("\nimport { ")).trim()).digest("hex").slice(0, 16))
+  const script = JSON.stringify(createHash("sha256").update(js.slice(0, js.lastIndexOf("\nimport { ")).trim() + js.includes("t.__scopeId = i")).digest("hex").slice(0, 16))
   return js.slice(0, at) + "const _sfc_done = " + js.slice(at + 15) + `
 _sfc_main.__hmrId = ${key}
 _sfc_main.__file = ${JSON.stringify(id)}

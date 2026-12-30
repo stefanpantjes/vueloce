@@ -1,7 +1,7 @@
 # Vueloce's compiler: templates of Vue components with the Options API, to render functions for Vue 3.
 # The script stays as it is. Written in Mite. The names and rules are those of @vue/compiler-core 3.5.
 #
-# A server: each line is JSON, ["path", "custom elements in it", "the component"]. Back comes `yes`, the number of bytes
+# A server: each line is JSON, ["path", "custom elements in it", "the component", "id for scoped styles"]. Back comes `yes`, the number of bytes
 # and the code, or `no` and why: what is not supported here is left to the compiler of Vue.
 
 OPEN = "{{{{"
@@ -25,6 +25,8 @@ class Node:
   attrs: list[Attr]
   kids: list[Node]
   at: int = 0
+  # Inside <Transition> and the like, which change the element that they get
+  loose: bool = false
 
 class Comp:
   path: str
@@ -36,6 +38,10 @@ class Comp:
   tree: list[Node]
   has_template: bool = false
   body: str = ""
+  id: str = ""
+  styles: str = ""
+  scoped: bool = false
+  slotted: bool = false
   errs: list[(int, str)]
 
 def bad(c: Comp, at: int, why: str):
@@ -329,6 +335,7 @@ def squeeze(s: str) -> str:
 
 class Opts:
   keep: bool = false
+  facts: bool = false
   custom: list[str]
 
 class Gen:
@@ -339,6 +346,10 @@ class Gen:
   dirs: dict[str, str]
   self_name: str = ""
   scoped: bool = false
+  still: bool = false
+  refs: set[str]
+  # Names that must come from the component, and where: only for `facts`
+  asked: list[(str, int)]
 
 struct Dir:
   name: str
@@ -382,8 +393,9 @@ def cap(s: str) -> str: return s[:1].upper() + s[1:]
 def asset(s: str) -> str: return "".join(chr(b) if word_byte(b) and b < 128 else "_{b}_" for b in s)
 
 # Which words from a up to b, the parameters of a function or what stands behind const, are names that are declared
-def bound(toks: list[Tok], pair: list[int], a: int, b: int) -> list[int]:
+def bound(toks: list[Tok], pair: list[int], a: int, to: int) -> list[int]:
   out: list[int] = []
+  b = min(to, len(toks))
   i = a
   while i < b:
     t = toks[i]
@@ -512,8 +524,10 @@ def ref_js(g: Gen, vars: set[str], s: str, base: int) -> str:
       if any(a <= i and i < b for a, b in own.get(t.s) ?? []): continue
       if t.s in vars:
         g.scoped = true
+        g.refs.add(t.s)
         continue
       new = t.s if allowed(t.s) else "_ctx." + t.s
+      if g.o.facts and not allowed(t.s): g.asked.append((t.s, base + t.at))
       if key: new = "{t.s}: {new}"
     out += s[last:t.at] + new
     last = t.to
@@ -527,7 +541,9 @@ def params(g: Gen, mut vars: set[str], s: str, base: int) -> str:
   pair = pairs(g.c, toks, base) else: return ""
   if not toks: return ""
   done = ref_js(g, vars, code, base - 1)
-  for n in bound(toks, pair, 1, pair[0]): vars.add(toks[n].s)
+  for n in bound(toks, pair, 1, pair[0]):
+    if toks[n].s in vars: g.refs.add(toks[n].s)
+    vars.add(toks[n].s)
   return done.removesuffix(" => 0")
 
 def is_member(toks: list[Tok], pair: list[int]) -> bool:
@@ -585,7 +601,7 @@ def cached(g: Gen, code: str) -> str:
   k = "_cache[{g.caches - 1}]"
   return "{k} || ({k} = {code})"
 
-def on_js(g: Gen, vars: set[str], d: Dir, component: bool, plain: bool) -> (str, str):
+def on_js(g: Gen, vars: set[str], d: Dir, component: bool, plain: bool) -> (str, str, bool):
   c = g.c
   raw = d.arg
   if raw == "" or raw[0] == '[': bad(c, d.at, "an event with a changing name")
@@ -596,8 +612,8 @@ def on_js(g: Gen, vars: set[str], d: Dir, component: bool, plain: bool) -> (str,
   keep = true
   if d.val.strip() != "":
     toks = scan(c, d.val, d.at, true)
-    pair = pairs(c, toks, d.at) else: return (key, "")
-    if not toks: return (key, "")
+    pair = pairs(c, toks, d.at) else: return (key, "", true)
+    if not toks: return (key, "", true)
     member = is_member(toks, pair)
     fn = is_fn(toks, pair, 0) or toks[0].s == "function"
     mine = vars
@@ -633,7 +649,7 @@ def on_js(g: Gen, vars: set[str], d: Dir, component: bool, plain: bool) -> (str,
     if "middle" in others: key = "onMouseup"
   if others: code = "{use(g, "withModifiers")}({code}, {to_json(others)})"
   if keys and typing: code = "{use(g, "withKeys")}({code}, {to_json(keys)})"
-  return (key + options, cached(g, code) if keep else code)
+  return (key + options, cached(g, code) if keep else code, keep)
 
 # An object of props. What is there twice is joined for class, style and events, and otherwise the first counts
 def object(g: Gen, all: list[(str, str)]) -> str:
@@ -649,14 +665,54 @@ def object(g: Gen, all: list[(str, str)]) -> str:
     out.append("{to_json(k)}: {v}")
   return "{{ {", ".join(out)} }}"
 
+# What Vue has to look at when something changes, as bits: the numbers are those of its PatchFlags
+TEXT = 1
+CLASS = 2
+STYLE = 4
+PROPS = 8
+ALL_PROPS = 16
+EVENTS = 32
+STABLE = 64
+KEYED = 128
+UNKEYED = 256
+REFS = 512
+SLOTS = 1024
+
 struct Made:
   props: str = "null"
   dirs: list[str]
   inner: str = ""
+  flag: int = 0
+  names: list[str]
+  block: bool = false
+  own: bool = false
+  ref: bool = false
+
+# Notes that this prop can change
+def changes(mut m: Made, name: str, component: bool):
+  match name:
+    case "class" if not component: m.flag |= CLASS
+    case "style" if not component: m.flag |= STYLE
+    case "key": pass
+    case "ref": m.ref = true
+    case _:
+      if name not in m.names: m.names.append(name)
+
+# Without names in it, a value never changes. Rather not when in doubt
+def constant(s: str) -> bool:
+  quote = 0
+  for b in s:
+    if quote != 0:
+      if b == quote: quote = 0
+      elif b == '\\': return false
+    elif b == '"' or b == 39: quote = b
+    elif not (b.isdigit() or b.isspace() or b in [44, 45, 91, 93]): return s.strip() in ["true", "false"]
+  return s.strip() != ""
 
 def props_js(g: Gen, vars: set[str], n: Node, kind: str, loop: bool, key: str) -> Made:
   c = g.c
   made = Made()
+  component = kind == "component" or kind == "dynamic"
   parts: list[str] = []
   now_: list[(str, str)] = []
   if key != "" and not any(a.name in [":key", "v-bind:key", "key"] for a in n.attrs): now_.append(("key", key))
@@ -669,6 +725,7 @@ def props_js(g: Gen, vars: set[str], n: Node, kind: str, loop: bool, key: str) -
           now_.append((camel(d.arg), to_json(d.val)))
           continue
         if d.arg == "is" and (kind == "dynamic" or d.val.startswith("vue:")): continue
+        if d.arg == "ref": made.ref = true
         if d.arg == "ref" and loop: now_.append(("ref_for", "true"))
         if d.arg in ["src", "href", "poster", "xlink:href", "srcset"] and (d.val[0] ?? 0) in [46, 126, 64]: bad(c, d.at, "a file from the project in `{d.arg}`")
         now_.append((d.arg, to_json(squeeze(d.val).strip() if d.arg == "class" else d.val)))
@@ -678,6 +735,7 @@ def props_js(g: Gen, vars: set[str], n: Node, kind: str, loop: bool, key: str) -
           if now_: parts.append(object(g, now_))
           now_ = []
           parts.append(value_js(g, vars, d))
+          made.flag |= ALL_PROPS
           continue
         if d.arg == "" or d.arg[0] == '[' or d.mods: bad(c, d.at, "`{a.name}`")
         if d.arg == "is" and kind == "dynamic": continue
@@ -685,12 +743,21 @@ def props_js(g: Gen, vars: set[str], n: Node, kind: str, loop: bool, key: str) -
         if d.arg == "ref" and loop: now_.append(("ref_for", "true"))
         v = value_js(g, vars, d) if d.has else ref_js(g, vars, camel(d.arg), d.at)
         now_.append((camel(d.arg) if kind == "slot" else d.arg, v))
+        if d.arg == "key": made.block = true
+        if d.arg == "ref" or not constant(v): changes(made, d.arg, component)
       case "on":
         if d.arg == "" and d.has:
           if now_: parts.append(object(g, now_))
           now_ = []
           parts.append("{use(g, "toHandlers")}({value_js(g, vars, d)}{"" if kind != "" else ", true"})")
-        else: now_.append(on_js(g, vars, d, kind == "component" or kind == "dynamic", kind == ""))
+          made.flag |= ALL_PROPS
+        else:
+          name, code, kept = on_js(g, vars, d, component, kind == "")
+          now_.append((name, code))
+          vnode_ = name.startswith("onVnode")
+          if kind != "component" and name.lower() != "onclick" and name != "onUpdate:modelValue" and not vnode_: made.flag |= EVENTS
+          if vnode_: made.ref = true
+          if not kept: changes(made, name, component)
       case "model":
         toks = scan(c, d.val, d.at, true)
         pair = pairs(c, toks, d.at) else: return made
@@ -699,16 +766,21 @@ def props_js(g: Gen, vars: set[str], n: Node, kind: str, loop: bool, key: str) -
         g.scoped = false
         v = value_js(g, vars, d)
         set_ = "$event => (({v}) = $event)"
-        if not g.scoped: set_ = cached(g, set_)
+        fresh = g.scoped
+        if not fresh: set_ = cached(g, set_)
         g.scoped = was or g.scoped
         if d.arg != "" and (d.arg[0] == '[' or kind == ""): bad(c, d.at, "`{a.name}`")
         mods = ", ".join("{to_json(m)}: true" for m in d.mods)
         if kind != "":
           now_.append((d.arg or "modelValue", v))
           now_.append(("onUpdate:" + (camel(d.arg) or "modelValue"), set_))
+          changes(made, d.arg or "modelValue", component)
+          if fresh: changes(made, "onUpdate:" + (camel(d.arg) or "modelValue"), component)
+          if kind == "dynamic" and d.arg != "" and d.arg != "modelValue": made.flag |= EVENTS
           if d.mods: now_.append(((d.arg or "model") + "Modifiers", "{{ {mods} }}"))
           continue
         now_.append(("onUpdate:modelValue", set_))
+        if fresh: changes(made, "onUpdate:modelValue", component)
         which = ""
         match n.tag:
           case "select": which = "vModelSelect"
@@ -726,9 +798,12 @@ def props_js(g: Gen, vars: set[str], n: Node, kind: str, loop: bool, key: str) -
       case "html":
         now_.append(("innerHTML", value_js(g, vars, d)))
         made.inner = "html"
+        changes(made, "innerHTML", component)
       case "text":
-        now_.append(("textContent", "{use(g, "toDisplayString")}({value_js(g, vars, d)})"))
+        v = value_js(g, vars, d)
+        now_.append(("textContent", v if constant(v) else "{use(g, "toDisplayString")}({v})"))
         made.inner = "text"
+        if not constant(v): changes(made, "textContent", component)
       case "if" | "else-if" | "else" | "for" | "slot": pass
       case "once" | "memo" | "pre" | "cloak" | "is": bad(c, d.at, "v-{d.name}")
       case _:
@@ -742,16 +817,23 @@ def props_js(g: Gen, vars: set[str], n: Node, kind: str, loop: bool, key: str) -
         elif d.mods: line += ", void 0"
         if d.mods: line += ", {{ " + ", ".join("{to_json(m)}: true" for m in d.mods) + " }}"
         made.dirs.append(line + "]")
+        made.own = true
+        if n.kids: made.block = true
   if now_: parts.append(object(g, now_))
   if len(parts) == 1:
     made.props = parts[0]
     if not parts[0].startswith("{{"): made.props = "{use(g, "normalizeProps")}({use(g, "guardReactiveProps")}({parts[0]}))"
   elif parts: made.props = "{use(g, "mergeProps")}({", ".join(parts)})"
+  if made.flag & ALL_PROPS != 0:
+    made.flag = ALL_PROPS
+    made.names = []
+  elif made.names: made.flag |= PROPS
   return made
 
 struct Part:
   text: bool
   code: str
+  fixed: bool = true
 
 def blank(n: Node) -> bool: return n.tag == "" and n.text.strip() == ""
 
@@ -795,20 +877,34 @@ def text_js(g: Gen, vars: set[str], n: Node) -> str:
     i = e + 2
   return " + ".join(out)
 
-def fragment(g: Gen, key: str, inner: str) -> str:
-  return "{use(g, "createVNode")}({use(g, "Fragment")}, {"{{ key: " + key + " }}" if key != "" else "null"}, {inner})"
+# A block: Vue remembers what can change anywhere in it, and only looks at that
+def fragment(g: Gen, key: str, inner: str, flag: int) -> str:
+  return "({use(g, "openBlock")}({"true" if flag != STABLE else ""}), {use(g, "createElementBlock")}({use(g, "Fragment")}, {"{{ key: " + key + " }}" if key != "" else "null"}, {inner}, {flag}))"
+
+def made_js(g: Gen, type: str, m: Made, inner: str, component: bool, block: bool) -> str:
+  args = [type, m.props, inner or "null", str(m.flag), to_json(m.names)]
+  if not m.names:
+    args.pop()
+    if m.flag == 0:
+      args.pop()
+      if inner == "":
+        args.pop()
+        if m.props == "null": args.pop()
+  name = ("createBlock" if component else "createElementBlock") if block else "createVNode" if component else "createElementVNode"
+  out = "{use(g, name)}({", ".join(args)})"
+  return "({use(g, "openBlock")}(), {out})" if block else out
 
 def is_template(n: Node) -> bool: return n.tag == "template" and any(directive(a).name in ["if", "else-if", "else", "for", "slot"] for a in n.attrs)
 
 # One branch of v-if or one row of v-for: the element itself, or what stands in a <template>
-def one(g: Gen, vars: set[str], n: Node, loop: bool, pre: bool, key: str, row: bool = false) -> str:
-  if not is_template(n): return vnode(g, vars, n, loop, pre, key)
+def one(g: Gen, vars: set[str], n: Node, loop: bool, pre: bool, key: str, how: str, row: bool = false) -> str:
+  if not is_template(n): return vnode(g, vars, n, loop, pre, key, how)
   mine = tidy(g, n.kids, pre)
   if len(mine) == 1 and mine[0].tag != "" and not is_template(mine[0]) and dir_of(mine[0], "if") is none:
-    if dir_of(mine[0], "for") is none: return vnode(g, vars, mine[0], loop, pre, key)
+    if dir_of(mine[0], "for") is none: return vnode(g, vars, mine[0], loop, pre, key, how)
     if not row: return each_js(g, vars, mine[0], loop, pre, key)
   if not row and len(mine) == 1 and is_template(mine[0]) and dir_of(mine[0], "for") is not none and dir_of(mine[0], "if") is none: return each_js(g, vars, mine[0], loop, pre, key)
-  return fragment(g, key, array(g, nodes(g, vars, mine, loop, pre)))
+  return fragment(g, key, array(g, nodes(g, vars, mine, loop, pre)), STABLE)
 
 def each_js(g: Gen, vars: set[str], n: Node, loop: bool, pre: bool, key: str) -> str:
   f = dir_of(n, "for") else: return ""
@@ -824,8 +920,11 @@ def each_js(g: Gen, vars: set[str], n: Node, loop: bool, pre: bool, key: str) ->
       d = directive(a)
       if d.name == "bind" and d.arg == "key": mykey = value_js(g, mine, d)
       elif a.name == "key": mykey = to_json(a.val)
-  row = one(g, mine, n, true, pre, mykey, true)
-  return fragment(g, key, "{use(g, "renderList")}({ref_js(g, vars, right, at)}, {head} => {row})")
+  source = ref_js(g, vars, right, at)
+  fixed = constant(right)
+  row = one(g, mine, n, true, pre, mykey, "" if fixed else "block", true)
+  flag = STABLE if fixed else KEYED if any(a.name in [":key", "v-bind:key", "key"] for a in n.attrs) else UNKEYED
+  return fragment(g, key, "{use(g, "renderList")}({source}, {head} => {row})", flag)
 
 def for_parts(d: Dir) -> (str, str, int):
   s = d.val
@@ -839,6 +938,12 @@ def for_parts(d: Dir) -> (str, str, int):
     i += 1
   return ("", "", 0)
 
+# An element in which nothing ever changes: made once, and then Vue sees that it is the same
+def never_changes(n: Node) -> bool:
+  if n.tag == "": return OPEN not in n.text
+  if not native(n.tag) or n.tag in ["template", "svg", "math", "foreignObject"] or n.loose: return false
+  return all(directive(a).name == "" and a.name not in ["ref", "key", "is"] for a in n.attrs) and all(never_changes(k) for k in n.kids)
+
 def nodes(g: Gen, vars: set[str], kids: list[Node], loop: bool, pre: bool) -> list[Part]:
   out: list[Part] = []
   i = 0
@@ -849,13 +954,17 @@ def nodes(g: Gen, vars: set[str], kids: list[Node], loop: bool, pre: bool) -> li
     i += 1
     if n.tag == "":
       t = text_js(g, vars, n)
-      if t != "": out.append(Part(true, t))
+      if t != "": out.append(Part(true, t, OPEN not in n.text))
       continue
     cond = dir_of(n, "if")
     if cond is none:
       if dir_of(n, "else") is not none or dir_of(n, "else-if") is not none: bad(g.c, n.at, "v-else without v-if")
       if dir_of(n, "for") is not none: out.append(Part(false, each_js(g, vars, n, loop, pre, "")))
-      else: out.append(Part(false, one(g, vars, n, loop, pre, "")))
+      elif not g.still and never_changes(n):
+        g.still = true
+        out.append(Part(false, cached(g, one(g, vars, n, loop, pre, "", "still"))))
+        g.still = false
+      else: out.append(Part(false, one(g, vars, n, loop, pre, "", "")))
       continue
     code = ""
     c = cond
@@ -863,7 +972,7 @@ def nodes(g: Gen, vars: set[str], kids: list[Node], loop: bool, pre: bool) -> li
     while true:
       if not ended: code += "({value_js(g, vars, c)}) ? "
       if dir_of(n, "for") is not none: code += each_js(g, vars, n, loop, pre, own_key(g, vars, n, count))
-      else: code += one(g, vars, n, loop, pre, own_key(g, vars, n, count))
+      else: code += one(g, vars, n, loop, pre, own_key(g, vars, n, count), "block")
       count += 1
       if ended: break
       code += " : "
@@ -890,7 +999,7 @@ def own_key(g: Gen, vars: set[str], n: Node, count: int) -> str:
   return str(count)
 
 def array(g: Gen, ps: list[Part]) -> str:
-  return "[" + ", ".join("{use(g, "createTextVNode")}({p.code})" if p.text else p.code for p in ps) + "]"
+  return "[" + ", ".join("{use(g, "createTextVNode")}({p.code}{"" if p.fixed else ", 1"})" if p.text else p.code for p in ps) + "]"
 
 def builtin_tag(s: str) -> str:
   match s:
@@ -915,11 +1024,25 @@ def slot_fn(g: Gen, vars: set[str], d: Dir?, kids: list[Node], loop: bool, pre: 
   if d is not none: head = params(g, mine, d.val, d.at)
   return "{use(g, "withCtx")}({head} => {array(g, nodes(g, mine, tidy(g, kids, pre), loop, pre))})"
 
-def slots_js(g: Gen, vars: set[str], n: Node, loop: bool, pre: bool) -> str:
+# Whether a slot of this component itself is passed on in here
+def passes_on(kids: list[Node]) -> bool: return any(k.tag == "slot" or passes_on(k.kids) for k in kids)
+
+# The slots, and whether they can change: then the component has to look at them every time
+def slots_js(g: Gen, vars: set[str], n: Node, loop: bool, pre: bool) -> (str, bool):
+  was = g.refs
+  g.refs = {}
+  code, moving = slots_in(g, vars, n, loop, pre)
+  if any(r in vars for r in g.refs): moving = true
+  g.refs |= was
+  if code == "": return ("", false)
+  return (code.replace("\0", "2" if moving else "3" if passes_on(n.kids) else "1", 1), moving)
+
+def slots_in(g: Gen, vars: set[str], n: Node, loop: bool, pre: bool) -> (str, bool):
   whole = dir_of(n, "slot")
   if whole is not none:
     name, fixed = slot_name(g, vars, whole)
-    return "{{ {name if fixed else "[" + name + "]"}: {slot_fn(g, vars, whole, n.kids, loop, pre)} }}"
+    return ("{{ {name if fixed else "[" + name + "]"}: {slot_fn(g, vars, whole, n.kids, loop, pre)}, _: \0 }}", not fixed)
+  moving = false
   fixed_: list[str] = []
   changing: list[str] = []
   rest: list[Node] = []
@@ -931,6 +1054,7 @@ def slots_js(g: Gen, vars: set[str], n: Node, loop: bool, pre: bool) -> str:
       rest.append(k)
       continue
     name, fixed = slot_name(g, vars, d)
+    if not fixed: moving = true
     f = dir_of(k, "for")
     cond = dir_of(k, "if")
     more = dir_of(k, "else-if")
@@ -953,7 +1077,7 @@ def slots_js(g: Gen, vars: set[str], n: Node, loop: bool, pre: bool) -> str:
     elif more is not none or last:
       if not open_:
         bad(g.c, k.at, "v-else without v-if")
-        return ""
+        return ("", false)
       if more is not none: changing[-1] += "({value_js(g, vars, more)}) ? {entry} : "
       else:
         changing[-1] += entry
@@ -964,11 +1088,14 @@ def slots_js(g: Gen, vars: set[str], n: Node, loop: bool, pre: bool) -> str:
   if any(not blank(k) for k in rest) or (len(fixed_) + len(changing) == 0 and len(rest) > 0):
     # Texts that a slot stood between are apart, as in Vue
     fixed_.append("default: {use(g, "withCtx")}(() => {array(g, nodes(g, vars, rest, loop, pre))})")
+  if not fixed_ and not changing: return ("", false)
+  fixed_.append("_: \0")
   out = "{{ {", ".join(fixed_)} }}"
-  if changing: return "{use(g, "createSlots")}({out}, [{", ".join(changing)}])"
-  return out
+  if changing: return ("{use(g, "createSlots")}({out}, [{", ".join(changing)}])", true)
+  return (out, moving)
 
-def vnode(g: Gen, vars: set[str], n: Node, loop: bool, pre: bool, key: str) -> str:
+# how: "block" for what can come and go
+def vnode(g: Gen, vars: set[str], n: Node, loop: bool, pre: bool, key: str, how: str) -> str:
   c = g.c
   tag = n.tag
   if tag in ["script", "style", "math"]: bad(c, n.at, "<{tag}>")
@@ -983,10 +1110,13 @@ def vnode(g: Gen, vars: set[str], n: Node, loop: bool, pre: bool, key: str) -> s
     out = "{use(g, "renderSlot")}(_ctx.$slots, {name}"
     kids = tidy(g, n.kids, pre)
     if any(a.name in [":key", "v-bind:key", "key"] for a in n.attrs): key = ""
-    if m.props != "null" or kids or key != "": out += ", " + (m.props if m.props != "null" else "{{}}")
+    apart = g.c.scoped and not g.c.slotted
+    if m.props != "null" or kids or key != "" or apart: out += ", " + (m.props if m.props != "null" else "{{}}")
     if kids: out += ", () => " + array(g, nodes(g, vars, kids, loop, pre))
+    elif key != "" or apart: out += ", undefined"
+    if apart: out += ", true"
     elif key != "": out += ", undefined"
-    return out + (", undefined, " + key if key != "" else "") + ")"
+    return out + (", " + key if key != "" else "") + ")"
   built = builtin_tag(tag)
   dynamic = tag == "component" or tag == "Component"
   kind = "dynamic" if dynamic else "component" if built != "" or (not native(tag) and tag not in g.o.custom) or tag[0].isupper() else ""
@@ -1007,23 +1137,53 @@ def vnode(g: Gen, vars: set[str], n: Node, loop: bool, pre: bool, key: str) -> s
     if len(real) > 1 and dir_of(real[1], "else") is none and dir_of(real[1], "else-if") is none: bad(c, n.at, "<transition> with more elements")
     if len(real) == 1 and real[0].tag != "" and dir_of(real[0], "show") is not none and dir_of(real[0], "if") is none and dir_of(real[0], "for") is none: n.attrs.append(Attr("persisted", at: n.at))
   m = props_js(g, vars, n, kind, loop, key)
+  # Nothing else would make Vue look at a ref or directive
+  if (m.ref or m.dirs) and not m.block and (m.flag == 0 or m.flag == EVENTS): m.flag |= REFS
   inner = ""
+  if built != "":
+    for k in n.kids: k.loose = true
   if m.inner == "" and n.kids:
     keep = pre or tag == "pre"
     if tag in ["pre", "textarea"] and n.kids[0].tag == "": n.kids[0].text = n.kids[0].text.removeprefix("\r").removeprefix("\n")
     if tag == "textarea" and any(k.tag != "" for k in n.kids): bad(c, n.at, "elements in <textarea>")
-    if kind != "" and built != "Teleport" and built != "KeepAlive": inner = slots_js(g, vars, n, loop, keep)
+    if kind != "" and built != "Teleport" and built != "KeepAlive":
+      inner, moving = slots_js(g, vars, n, loop, keep)
+      if moving: m.flag |= SLOTS
     else:
       ps = nodes(g, vars, tidy(g, n.kids, keep), loop, keep)
-      if len(ps) == 1 and ps[0].text and built == "": inner = ps[0].code
+      # A directive of the app itself can put something beside the text, so there it stays an element of the list
+      if len(ps) == 1 and ps[0].text and built == "" and not m.own:
+        inner = ps[0].code
+        if not ps[0].fixed: m.flag |= TEXT
       elif ps: inner = array(g, ps)
-    if inner == "{{  }}": inner = ""
-  out = "{use(g, "createVNode")}({type}"
-  if m.props != "null" or inner != "": out += ", " + m.props
-  if inner != "": out += ", " + inner
-  out += ")"
+  block = m.block or dynamic or built in ["Teleport", "Suspense", "KeepAlive"] or (kind == "" and tag in ["svg", "foreignObject"])
+  if built == "KeepAlive": m.flag |= SLOTS
+  if how == "block": block = true
+  if how == "still": m.flag = -1
+  out = made_js(g, type, m, inner, kind != "", block)
   if m.dirs: out = "{use(g, "withDirectives")}({out}, [{", ".join(m.dirs)}])"
   return out
+
+# The plugin of Vue makes the CSS itself: here it is only imported, by the name that it gives a style
+def style(c: Comp, n: Node) -> bool:
+  end = c.src.find("</style>", c.pos) ?? -1
+  css = c.src[c.pos:end] if end >= 0 else ""
+  lang = "css"
+  scoped = false
+  for a in n.attrs:
+    if a.name == "scoped": scoped = true
+    elif a.name == "lang" and a.val != "" and all(word_byte(b) for b in a.val): lang = a.val
+    else: end = -1
+  if end < 0 or "v-bind(" in css or (scoped and c.id == ""):
+    bad(c, n.at, "this <style>")
+    return false
+  c.pos = end + 8
+  if css.strip() == "": return true
+  if scoped:
+    c.scoped = true
+    if "::v-slotted(" in css or ":slotted(" in css: c.slotted = true
+  c.styles += "import {to_json("{c.path}?vue&type=style&index={c.styles.count("\n")}{"&scoped=" + c.id if scoped else ""}&lang.{lang}")}\n"
+  return true
 
 def parse(c: Comp) -> bool:
   while true:
@@ -1039,7 +1199,7 @@ def parse(c: Comp) -> bool:
     c.pos += 1
     n = Node(tag_name(c), at: at)
     closed = attributes(c, n)
-    if closed or n.attrs:
+    if closed or (n.attrs and n.tag != "style"):
       bad(c, at, "<{n.tag}{"".join(" " + a.name for a in n.attrs)}>")
       return false
     match n.tag:
@@ -1054,6 +1214,8 @@ def parse(c: Comp) -> bool:
         c.has_template = true
         contents(c, n)
         c.tree = n.kids
+      case "style":
+        if not style(c, n): return false
       case _:
         bad(c, at, "<{n.tag}>")
         return false
@@ -1078,15 +1240,18 @@ def script_js(c: Comp) -> str:
   a, b = toks[found[0]], toks[found[0] + 1]
   return lines + c.script[:a.at] + "const _sfc_main =" + c.script[b.to:]
 
-def compile(path: str, src: str, o: Opts) -> Comp:
-  c = Comp(path, src)
+def compile(path: str, src: str, id: str, o: Opts) -> Comp:
+  c = Comp(path, src, id: id)
   if not parse(c): return c
   g = Gen(c, o)
   g.self_name = cap(camel(path[len(folder(path)):].rpartition(".")[0]))
-  ps = nodes(g, {}, tidy(g, c.tree, false), false, false)
+  top = tidy(g, c.tree, false)
   root = "null"
-  if len(ps) == 1: root = array(g, ps)[1:-1]
-  elif ps: root = fragment(g, "", array(g, ps))
+  if len(top) == 1 and top[0].tag not in ["", "slot", "template"] and dir_of(top[0], "if") is none and dir_of(top[0], "for") is none: root = vnode(g, {}, top[0], false, false, "", "block")
+  else:
+    ps = nodes(g, {}, top, false, false)
+    if len(ps) == 1: root = ps[0].code
+    elif ps: root = fragment(g, "", array(g, ps), STABLE)
   body = script_js(c)
   if c.errs: return c
   head = ""
@@ -1094,19 +1259,274 @@ def compile(path: str, src: str, o: Opts) -> Comp:
   for t, id in g.dirs.items(): head += "  const {id} = {use(g, "resolveDirective")}({to_json(t)})\n"
   # Imports may stand at the end, and then the lines of the script stay where they are
   names = ", ".join("{u} as _{u}" for u in c.used)
-  c.body = "{body}\nimport {{ {names} }} from \"vue\"\nfunction _sfc_render(_ctx, _cache) {{\n{head}  return {root}\n}}\nexport default /*#__PURE__*/ ((s, r) => {{ (s.__vccOpts || s).render = r; return s }})(_sfc_main, _sfc_render)\n"
+  c.body = "{body}\nimport {{ {names} }} from \"vue\"\n{c.styles}function _sfc_render(_ctx, _cache) {{\n{head}  return {root}\n}}\nexport default /*#__PURE__*/ ((s, r{", i" if c.scoped else ""}) => {{ {"const t = s.__vccOpts || s; t.render = r; t.__scopeId = i" if c.scoped else "(s.__vccOpts || s).render = r"}; return s }})(_sfc_main, _sfc_render{", \"data-v-{c.id}\"" if c.scoped else ""})\n"
   return c
 
+# What a component declares and what it uses, to find mistakes. When in doubt it says so with `open` (props and events) or `unsure` (names)
+struct Given:
+  name: str
+  line: int
+  kind: str
+
+struct Used:
+  tag: str
+  line: int
+  given: list[Given]
+
+class Facts:
+  props: list[str]
+  emits: list[str]
+  names: list[str]
+  imports: list[(str, str)]
+  tags: list[Used]
+  asked: list[(str, int)]
+  open: bool = false
+  unsure: bool = false
+
+class Script:
+  toks: list[Tok]
+  pair: list[int]
+  f: Facts
+
+def bare(t: Tok) -> str: return t.s[1:-1] if t.k == "str" else t.s
+
+# The keys of an object, each with the place of what comes behind it. None when more can be in it
+def keys(x: Script, o: int) -> list[(str, int)]?:
+  out: list[(str, int)] = []
+  i = o + 1
+  while i < x.pair[o]:
+    while at_tok(x.toks, i) in ["async", "*"] and at_tok(x.toks, i + 1) not in [":", "(", ","]: i += 1
+    t = x.toks[i]
+    if t.k not in ["id", "str"]: return none
+    out.append((bare(t), i + 1))
+    while i < x.pair[o] and at_tok(x.toks, i) != ",": i = x.pair[i] + 1 if x.pair[i] > i else i + 1
+    i += 1
+  return out
+
+# The names in ["a", "b"] or { a: ..., b: ... }
+def listed(x: Script, i: int) -> list[str]?:
+  match at_tok(x.toks, i):
+    case "[":
+      out: list[str] = []
+      for t in x.toks[i + 1:x.pair[i]]:
+        if t.k == "str": out.append(bare(t))
+        elif t.s != ",": return none
+      return out
+    case "{{":
+      all = keys(x, i) else: return none
+      return [k for k, _ in all]
+    case _: return none
+
+# The members of a type that is written out, as in defineProps<{ a: string, b?: number }>()
+def typed(x: Script, i: int) -> list[str]?:
+  if at_tok(x.toks, i) != "{{" or at_tok(x.toks, x.pair[i] + 1) != ">": return none
+  out: list[str] = []
+  j = i + 1
+  while j < x.pair[i]:
+    t = x.toks[j]
+    next = at_tok(x.toks, j + 1)
+    if t.s in ["extends", "in"] and t.k == "id" and next != ":": return none
+    if t.k in ["id", "str"] and (next in [":", "?:", "("] or (next == "?" and at_tok(x.toks, j + 2) == ":")) and at_tok(x.toks, j - 1) != ".": out.append(bare(t))
+    # An event as a function: (e: "save", id: number): void
+    if at_tok(x.toks, j) == "(":
+      for t2 in x.toks[j + 1:x.pair[j]]:
+        if t2.k == "str": out.append(bare(t2))
+    j = x.pair[j] + 1 if x.pair[j] > j else j + 1
+  return out
+
+def imports(x: Script):
+  for i, t in enumerate(x.toks):
+    if t.k != "id" or t.s != "import" or x.pair[i] >= 0 or at_tok(x.toks, i + 1) in ["(", "."] or at_tok(x.toks, i - 1) == ".": continue
+    j = i + 1
+    mine: list[str] = []
+    while j < len(x.toks) and x.toks[j].k != "str":
+      n = x.toks[j]
+      if n.k == "id" and n.s not in ["from", "type", "as"] and at_tok(x.toks, j + 1) != "as": mine.append(n.s)
+      j += 1
+    if j < len(x.toks):
+      for m in mine: x.f.imports.append((m, bare(x.toks[j])))
+
+# <script setup>: all that is declared at the top can be used in the template
+def setup(x: Script):
+  f = x.f
+  i = 0
+  while i < len(x.toks):
+    t = x.toks[i]
+    if t.k == "id" and at_tok(x.toks, i - 1) != ".":
+      next = at_tok(x.toks, i + 1)
+      match t.s:
+        case "const" | "let" | "var":
+          a = i + 1
+          while a < len(x.toks):
+            e = x.pair[a] + 1 if x.pair[a] > a else a + 1
+            for n in bound(x.toks, x.pair, a, e): f.names.append(x.toks[n].s)
+            # shortcut: without a full parser the end of a value is not known, so of `let a = 1, b = 2` the rest is unsure
+            if at_tok(x.toks, e) != ",": break
+            a = e + 1
+        case "function" | "class" | "enum":
+          if i + 1 < len(x.toks): f.names.append(x.toks[i + 2 if next == "*" else i + 1].s)
+        case _: pass
+    if t.k == "p" and t.s == "," : f.unsure = true
+    i = x.pair[i] + 1 if x.pair[i] > i else i + 1
+  for i, t in enumerate(x.toks):
+    if t.k != "id" or at_tok(x.toks, i - 1) == ".": continue
+    if t.s not in ["defineProps", "defineEmits", "defineModel"]: continue
+    typed_ = at_tok(x.toks, i + 1) == "<"
+    call = i + 1
+    while call < len(x.toks) and at_tok(x.toks, call) != "(": call = x.pair[call] + 1 if x.pair[call] > call else call + 1
+    if call >= len(x.toks):
+      f.open = true
+      continue
+    if t.s == "defineModel":
+      name = bare(x.toks[call + 1]) if x.toks[call + 1].k == "str" else "modelValue"
+      f.props.append(name)
+      f.emits.append("update:" + name)
+      continue
+    all = (typed(x, i + 2) if typed_ else listed(x, call + 1)) else:
+      f.open = true
+      f.unsure = true
+      continue
+    if t.s == "defineProps": f.props += all
+    else: f.emits += all
+  f.names += f.props
+
+# export default { ... }: the names are those of its props, data, computed, methods and inject
+def options(x: Script):
+  f = x.f
+  at = -1
+  for i, t in enumerate(x.toks):
+    if t.k == "id" and t.s == "export" and at_tok(x.toks, i + 1) == "default": at = i + 2
+  if at >= 0 and at_tok(x.toks, at) == "defineComponent": at += 2
+  if at < 0:
+    f.unsure = true
+    return
+  all = (keys(x, at) if at_tok(x.toks, at) == "{{" else none) else:
+    f.open = true
+    f.unsure = true
+    return
+  for k, i in all:
+    v = i + 1 if at_tok(x.toks, i) == ":" else i
+    match k:
+      case "mixins" | "extends":
+        f.open = true
+        f.unsure = true
+      case "setup" | "asyncData" | "render": f.unsure = true
+      case "props" | "emits":
+        found = listed(x, v) else:
+          f.open = true
+          f.unsure = true
+          continue
+        if k == "props":
+          f.props += found
+          f.names += found
+        else: f.emits += found
+      case "computed" | "methods" | "inject":
+        found = listed(x, v) else:
+          f.unsure = true
+          continue
+        f.names += found
+      case "data":
+        # data() { return { ... } } or data: () => ({ ... })
+        o = -1
+        j = v
+        while j < len(x.toks) and at_tok(x.toks, j) != ",":
+          if at_tok(x.toks, j) == "=>" and at_tok(x.toks, j + 1) == "(" : o = j + 2
+          if at_tok(x.toks, j) == "{{":
+            n = j + 1
+            while n < x.pair[j]:
+              if at_tok(x.toks, n) == "return":
+                if o >= 0: f.unsure = true
+                o = n + 1
+              if at_tok(x.toks, n) == "if": f.unsure = true
+              n = x.pair[n] + 1 if x.pair[n] > n else n + 1
+          j = x.pair[j] + 1 if x.pair[j] > j else j + 1
+        found = (listed(x, o) if at_tok(x.toks, o) == "{{" else none) else:
+          f.unsure = true
+          continue
+        f.names += found
+      case _: pass
+
+def uses(c: Comp, n: Node, f: Facts):
+  if n.tag != "":
+    u = Used(n.tag, c.src[:n.at].count("\n") + 1)
+    for a in n.attrs:
+      d = directive(a)
+      line = c.src[:a.at].count("\n") + 1
+      if d.arg.startswith("["): continue
+      match d.name:
+        case "" | "bind" if d.arg != "": u.given.append(Given(d.arg, line, "prop"))
+        case "on" if d.arg != "": u.given.append(Given(d.arg, line, "event"))
+        case "model": u.given.append(Given(d.arg or "modelValue", line, "prop"))
+        case _: pass
+    f.tags.append(u)
+  for k in n.kids: uses(c, k, f)
+
+def facts(path: str, src: str, o: Opts) -> Facts:
+  f = Facts()
+  c = Comp(path, src)
+  g = Gen(c, o)
+  scripts = 0
+  while true:
+    at = src.find("<", c.pos) else: break
+    c.pos = at + 1
+    if src[at:at + 4] == "<!--":
+      c.pos = (src.find("-->", at) ?? len(src)) + 3
+      continue
+    n = Node(tag_name(c), at: at)
+    if n.tag == "" or attributes(c, n): continue
+    if n.tag == "template" and not n.attrs:
+      inside = c.pos
+      contents(c, n)
+      if c.errs:
+        # Not read to its end, so nothing is said about it
+        c.pos = max(inside, src.rfind("</template>"))
+        f.open = true
+        continue
+      for k in n.kids: uses(c, k, f)
+      real = [k for k in n.kids if not blank(k)]
+      # What is not a prop goes to the first element, and when that is a component it can be a prop there
+      if any(not native(k.tag) and k.tag != "slot" for k in real): f.open = true
+      nodes(g, {}, tidy(g, n.kids, false), false, false)
+      f.asked = [(name, src[:from_].count("\n") + 1) for name, from_ in g.asked]
+      continue
+    end = src.find("</{n.tag}>", c.pos) ?? len(src)
+    if n.tag == "script":
+      scripts += 1
+      own = Comp(path, src)
+      toks = scan(own, src[c.pos:end], c.pos, true)
+      pair = pairs(own, toks, c.pos)
+      if pair is none or own.errs:
+        f.open = true
+        f.unsure = true
+      else:
+        x = Script(toks, pair, f)
+        imports(x)
+        if any(a.name == "setup" for a in n.attrs): setup(x)
+        else: options(x)
+      if any(a.name == "src" for a in n.attrs) or scripts > 1:
+        f.open = true
+        f.unsure = true
+      if any(a.name == "lang" for a in n.attrs): f.asked = []
+      if any(a.name == "lang" for a in n.attrs): f.unsure = true
+    c.pos = end
+  if "$attrs" in src or "useAttrs" in src: f.open = true
+  return f
+
 def main():
-  o = Opts(keep: "preserve" in args())
+  o = Opts(keep: "preserve" in args(), facts: "facts" in args())
   while true:
     line = read_line() else: break
-    q: (str, str, str) = from_json(line) else:
+    q: (str, str, str, str) = from_json(line) else:
       print("no 0: this is no question")
       continue
-    path, custom, src = q
+    path, custom, src, id = q
     o.custom = custom.split()
-    c = compile(path, src, o)
+    if o.facts:
+      out = to_json(facts(path, src, o))
+      print("yes {len(out)}")
+      write(out)
+      continue
+    c = compile(path, src, id, o)
     if c.errs: print("no {c.errs[0][0]}: {c.errs[0][1].replace("\n", " ")}")
     else:
       print("yes {len(c.body)}")

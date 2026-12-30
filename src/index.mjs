@@ -1,20 +1,23 @@
 // The Vue plugin of Vite with a native compiler in front of it. What that does not support goes to the Vue plugin as before.
+import { createHash } from "node:crypto"
 import { existsSync, readFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { availableParallelism } from "node:os"
-import { join } from "node:path"
+import { join, relative } from "node:path"
 import { fileURLToPath } from "node:url"
-import { cachedHook, lazyCompiler, settings, settled } from "./cache.mjs"
+import { cachedHook, lazyCompiler, read, settings } from "./cache.mjs"
+import { mistakes } from "./mistakes.mjs"
 import { hot, lineMap } from "./output.mjs"
+import { settled } from "./tailwind.mjs"
 import { worker } from "./worker.mjs"
 
-export { cssCache } from "./cache.mjs"
+export { cssCache } from "./tailwind.mjs"
 
 /** The versions of Vue of which the output was compared with that of Vue's own compiler. */
 export const TESTED = { from: [3, 5, 40], before: [3, 6, 0] }
 
 // Always left to Vue, so there is no need to ask
-const NEVER = /<script\b[^>]*\bsetup\b|<style\b/
+const NEVER = /<script\b[^>]*\bsetup\b/
 
 const program = fileURLToPath(new URL(`../bin/vueloce-${process.platform}-${process.arch}`, import.meta.url))
 
@@ -25,7 +28,7 @@ export default function vueloce(vue, options = {}) {
   const count = options.count ?? {}
   const state = { on: true, maps: true }
   count.native = count.vue = 0
-  let workers, dev = false, ask
+  let workers = [], dev = false, ask
 
   const cache = settings(options.cache, root)
   // Before the plugin is changed: what it is set to decides what it makes
@@ -40,8 +43,10 @@ export default function vueloce(vue, options = {}) {
   const transform = hook.handler
   const handler = async function (code, id, ...rest) {
     if (id.endsWith(".vue") && state.on && !rest[0]?.ssr && !NEVER.test(code) && !ask.leaves(code)) {
-      workers ??= Array.from({ length: Math.min(4, availableParallelism()) }, () => worker(program, ask.keep ? ["preserve"] : []))
-      const js = await workers.reduce((a, b) => b.busy < a.busy ? b : a).ask(JSON.stringify([id, ask.custom(code), code])).catch(e => {
+      // One more only when there is work for it: starting a program takes longer than compiling a few components
+      let w = workers.reduce((a, b) => b.busy < a.busy ? b : a, { busy: Infinity })
+      if (w.busy >= 8 && workers.length < Math.min(4, availableParallelism())) workers.push(w = worker(program, ask.keep ? ["preserve"] : []))
+      const js = await w.ask(JSON.stringify([id, ask.custom(code), code, ask.id(id, code)])).catch(e => {
         if (state.on) this.warn(`${e.message}. The Vue plugin does the rest`)
         state.on = false
       })
@@ -57,19 +62,43 @@ export default function vueloce(vue, options = {}) {
   if (vue.transform.handler) vue.transform.handler = handler
   else vue.transform = handler
 
+  // Around the cache: a component that was kept can use one that changed
+  const check = options.check !== false && mistakes(program, cache)
+  if (check) {
+    const h = vue.transform.handler ? vue.transform : { handler: vue.transform }, make = h.handler
+    const seen = async function (code, id, ...rest) {
+      const r = await make.call(this, code, id, ...rest)
+      if (id.endsWith(".vue") && state.found && !rest[0]?.ssr) {
+        if (state.serve) await check.one(this, id, code)
+        else check.add(id, code)
+      }
+      return r
+    }
+    if (vue.transform.handler) vue.transform.handler = seen
+    else vue.transform = seen
+    const { buildEnd } = vue
+    vue.buildEnd = async function (error) {
+      await buildEnd?.call(this, error)
+      if (!error && !state.serve) await check.all(this)
+    }
+  }
+
   const { configResolved, closeBundle } = vue
   vue.configResolved = function (c) {
     configResolved?.call(this, c)
     dev = c.command === "serve" && !c.isProduction
     state.maps = c.command === "serve" || !!c.build.sourcemap
-    ask = questions(vue.api?.options ?? {})
+    ask = questions(vue.api?.options ?? {}, c)
     const why = !existsSync(program) ? `there is no program for ${process.platform}-${process.arch}` : ask.why ?? untested(root)
     state.on = !why
+    state.found = existsSync(program)
+    state.serve = c.command === "serve"
     if (why) c.logger.info(`vueloce: ${why}, so the Vue plugin compiles all components`)
   }
   vue.closeBundle = async function (...a) {
-    workers?.forEach(w => w.stop())
-    workers = undefined
+    if (check) check.stop()
+    workers.forEach(w => w.stop())
+    workers = []
     // Vite can stop the process right behind this
     await settled()
     return closeBundle?.apply(this, a)
@@ -78,7 +107,7 @@ export default function vueloce(vue, options = {}) {
 }
 
 /** What the settings of the Vue plugin mean for the native compiler. */
-function questions({ template = {}, features = {}, customElement, include, exclude }) {
+function questions({ template = {}, features = {}, customElement, include, exclude }, { root, isProduction }) {
   const { whitespace, isCustomElement, comments, ...compiler } = template.compilerOptions ?? {}
   const { compilerOptions, transformAssetUrls: urls, ...other } = template
   const set = o => Object.keys(o).filter(k => o[k] !== undefined && !(Array.isArray(o[k]) && !o[k].length))
@@ -94,6 +123,8 @@ function questions({ template = {}, features = {}, customElement, include, exclu
     why: unknown.length ? `${unknown.join(", ")} ${unknown.length > 1 ? "are" : "is"} not supported` : undefined,
     keep: whitespace === "preserve",
     leaves: code => absolute && (/[\s"'](src|poster|srcset)\s*=\s*["']?\s*\//.test(code) || (/<(image|use)\b/.test(code) && /[\s"'](xlink:)?href\s*=\s*["']?\s*\//.test(code))),
+    // The id of scoped styles, as the Vue plugin makes it. It reads the file itself for the styles, so it has to be the same
+    id: (path, code) => /<style\b[^>]*\bscoped\b/.test(code) && !features.componentIdGenerator && read(path) === code ? createHash("sha256").update(relative(root, path).replaceAll("\\", "/") + (isProduction ? code : "")).digest("hex").slice(0, 8) : "",
     custom: code => isCustomElement ? [...new Set(Array.from(code.matchAll(/<([a-zA-Z][^\s/>]*)/g), m => m[1]))].filter(t => isCustomElement(t)).join(" ") : "",
   }
 }

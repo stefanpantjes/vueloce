@@ -13,6 +13,8 @@ export interface Options {
   cache?: boolean | CacheOptions
   /** Default: process.cwd() */
   root?: string
+  /** False to say nothing about props, events, components and names that look like a typing mistake. */
+  check?: boolean
   /** Gets how many components each compiler has done. */
   count?: { native?: number; vue?: number }
 }
@@ -20,8 +22,14 @@ export interface Options {
 /** The Vue plugin with a native compiler in front of it: `plugins: [vueloce(vue())]` */
 export default function vueloce(vue: Plugin, options?: Options): Plugin
 
-/** PostCSS plugins with Tailwind 4 that only run for CSS that changed: `css: { postcss: { plugins: cssCache(() => [tailwindcss()]) } }` */
-export function cssCache(plugins: () => AcceptedPlugin[], options?: Pick<Options, "cache" | "root"> & { count?: { kept?: number; made?: number } }): AcceptedPlugin[]
+type CssOptions = Pick<Options, "cache" | "root"> & { count?: { kept?: number; made?: number } }
+
+/**
+ * CSS of Tailwind 4 that is only made again when it changed. With PostCSS:
+ * `css: { postcss: { plugins: cssCache(() => [tailwindcss()]) } }`, and with @tailwindcss/vite: `plugins: [cssCache(tailwindcss())]`
+ */
+export function cssCache(plugins: () => AcceptedPlugin[], options?: CssOptions): AcceptedPlugin[]
+export function cssCache(plugin: Plugin[], options?: CssOptions): Plugin[]
 
 export const TESTED: { from: number[]; before: number[] }
 export const version: string

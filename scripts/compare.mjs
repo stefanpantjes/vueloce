@@ -17,7 +17,7 @@ const SEEDS = 8
 
 const walk = p => statSync(p).isDirectory() ? readdirSync(p).filter(f => f !== "node_modules").flatMap(f => walk(join(p, f))) : p.endsWith(".vue") ? [resolve(p)] : []
 const files = paths.flatMap(walk)
-const input = files.map(f => JSON.stringify([f, custom.join(" "), readFileSync(f, "utf8")]) + "\n").join("")
+const input = files.map(f => JSON.stringify([f, custom.join(" "), readFileSync(f, "utf8"), "x"]) + "\n").join("")
 const run = spawnSync(exe, keep ? ["preserve"] : [], { input, maxBuffer: 1 << 30 })
 const mine = new Map()
 for (let i = 0, b = run.stdout, f = 0; f < files.length; f++) {
@@ -105,7 +105,10 @@ const props = p => {
   if (o.style !== undefined && pathOf(o.style) === undefined) o.style = normalizeStyle([o.style])
   return o
 }
-const vnode = (type, p, children) => ({ type, props: props(p), children: children ?? null })
+// With `hints` also what Vue is told about what can change
+let hints = false
+const made = block => (type, p, children, flag = 0, names = []) => ({ type, props: props(p), children: children ?? null, ...(hints ? { hint: { flag, names: names ?? [], block } } : {}) })
+const vnode = made(false), inBlock = made(true)
 const each = (src, f) => {
   if (typeof src === "number") return Array.from({ length: src }, (_, i) => f(i + 1, i))
   if (typeof src === "string") return [...src].slice(0, 3).map((c, i) => f(c, i))
@@ -115,15 +118,16 @@ const each = (src, f) => {
 }
 const known = {
   openBlock() {}, setBlockTracking() {},
-  createVNode: vnode, createElementVNode: vnode, createBlock: vnode, createElementBlock: vnode,
-  createTextVNode: (t = " ") => ({ text: t }), createCommentVNode: t => ({ comment: t }),
+  createVNode: vnode, createElementVNode: vnode, createBlock: inBlock, createElementBlock: inBlock,
+  createTextVNode: (t = " ", flag = 0) => ({ text: t, ...(hints ? { hint: { flag, names: [], block: false } } : {}) }), createCommentVNode: t => ({ comment: t }),
   toDisplayString: x => ({ shown: x, toString: () => JSON.stringify(show(x)) }).toString(),
   normalizeClass: x => pathOf(x) !== undefined ? x : normalizeClass(x),
   normalizeStyle: x => pathOf(x) !== undefined ? x : normalizeStyle(Array.isArray(x) ? x : [x]),
   normalizeProps: x => x, guardReactiveProps: x => x,
-  mergeProps: (...a) => ({ $: "merge", all: a.map(props) }), toHandlers: (x, y) => ({ $: "on", x, y: !!y }),
+  // Objects beside each other come to the same as one
+  mergeProps: (...a) => ({ $: "merge", all: a.map(props).reduce((l, p) => { const o = l.at(-1), plain = x => x && pathOf(x) === undefined && !x.$; if (plain(o) && plain(p) && !Object.keys(p).some(k => k in o)) l[l.length - 1] = { ...o, ...p }; else l.push(p); return l }, []) }), toHandlers: (x, y) => ({ $: "on", x, y: !!y }),
   resolveComponent: (n, self) => `component ${n} ${!!self}`, resolveDirective: n => `directive ${n}`, resolveDynamicComponent: x => ({ dynamic: x }),
-  withCtx: f => f, renderList: each, renderSlot: (s, name, p, fallback, _, key) => ({ slot: name, key, props: props(p), fallback: fallback ? fallback() : null }),
+  withCtx: f => f, renderList: each, renderSlot: (s, name, p, fallback, apart, key) => ({ slot: name, key, apart: !!apart, props: props(p), fallback: fallback ? fallback() : null }),
   createSlots(o, more) {
     for (const s of more.flat()) if (s) o[s.name] = Object.assign((...a) => s.fn(...a), {}), o["key " + s.name] = s.key ?? null
     return o
@@ -132,10 +136,31 @@ const known = {
   withModifiers: (f, m) => ({ modifiers: m, f }), withKeys: (f, k) => ({ keys: k, f }),
 }
 const Vue = new Proxy(known, { get: (o, k) => o[k] ?? `vue ${String(k)}` })
-const clean = x => JSON.stringify(x, (k, v) => k === "_" ? undefined : v)
+const clean = x => JSON.stringify(x, (k, v) => k === "_" && !hints ? undefined : v)
+
+/** Whether we tell Vue at least what its own compiler does. More makes it only a little slower, less leaves a page as it was. */
+function covers(vue, ours, at = "") {
+  if (vue === null || typeof vue !== "object") return
+  if (vue.hint) {
+    const a = vue.hint, b = ours.hint, all = f => f & 16
+    const list = f => f & (64 | 128 | 256)
+    if (list(a.flag)) {
+      // A list that never changes may be seen as one that does
+      if (!(list(b.flag) === list(a.flag) || (list(a.flag) === 64 && list(b.flag)))) return `${at}: list ${a.flag}, ours ${b.flag}`
+    } else {
+      // What is a block is looked at anyway, so there a ref or directive needs no hint
+      const need = a.flag & ~((all(b.flag) ? 2 | 4 | 8 : 0) | (b.block ? 512 : 0))
+      if (need & ~b.flag) return `${at}: hint ${a.flag}, ours ${b.flag}`
+      if (!all(b.flag) && a.names.some(n => !b.names.includes(n))) return `${at}: props ${a.names}, ours ${b.names}`
+    }
+    if (a.block && !b.block) return `${at}: no block`
+  }
+  if ("_" in vue && !(ours._ === vue._ || ours._ === 2)) return `${at}: slots ${vue._}, ours ${ours._}`
+  for (const k of Object.keys(vue)) if (k !== "hint" && k !== "_") { const r = covers(vue[k], ours[k], `${at}.${k}${vue.type ? `<${JSON.stringify(vue.type).slice(1, 30)}>` : ""}`); if (r) return r }
+}
 
 function load(code, name) {
-  const body = code.replace(/^import \{([^}]*)\} from "vue"/gm, (_, l) => `const {${l.replace(/ as /g, ": ")}} = Vue`).replace(/^export function/gm, "function").replace(/^export default .*/gm, "")
+  const body = code.replace(/^import \{([^}]*)\} from "vue"/gm, (_, l) => `const {${l.replace(/ as /g, ": ")}} = Vue`).replace(/^import ".*/gm, "").replace(/^export function/gm, "function").replace(/^export default .*/gm, "")
   return new Function("Vue", body + `\nreturn ${name}`)(Vue)
 }
 function result(render, s) {
@@ -149,8 +174,8 @@ let same = 0, wrong = [], threw = 0, tries = 0
 const options = { whitespace: keep ? "preserve" : "condense", comments: false, isCustomElement: t => custom.includes(t) }
 for (const [f, code] of mine) {
   const { descriptor: d } = parse(readFileSync(f, "utf8"), { filename: f, templateParseOptions: options })
-  const theirs = compileTemplate({ source: d.template.content, ast: d.template.ast, filename: f, id: "x", isProd: true, transformAssetUrls: false,
-    compilerOptions: { ...options, hoistStatic: false } })
+  const theirs = compileTemplate({ source: d.template.content, ast: d.template.ast, filename: f, id: "x", isProd: true, scoped: d.styles.some(s => s.scoped), slotted: d.slotted, transformAssetUrls: false,
+    compilerOptions: { ...options, hoistStatic: false, scopeId: d.styles.some(s => s.scoped) ? "data-v-x" : undefined } })
   if (theirs.errors.length) { wrong.push([f, "only Vue refuses it: " + (theirs.errors[0].message ?? theirs.errors[0])]); continue }
   let a, b
   try { a = load(theirs.code, "render"); b = load(code.slice(code.lastIndexOf("\nimport {") + 1), "_sfc_render") } catch (e) { wrong.push([f, "does not parse: " + e.message]); continue }
@@ -160,6 +185,12 @@ for (const [f, code] of mine) {
     tries++
     if (x.startsWith("throws")) threw++
     if (x !== y) { let i = 0; while (x[i] === y[i]) i++; bad = `Vue  …${x.slice(Math.max(0, i - 90), i + 90)}\n    Ours …${y.slice(Math.max(0, i - 90), i + 90)}` }
+  }
+  for (let s = 0; s < SEEDS && !bad; s++) {
+    hints = true
+    const [x, y] = [result(a, s), result(b, s)].map(r => r.split("\n"))
+    hints = false
+    for (let i = 0; i < x.length && !bad; i++) if (!x[i].startsWith("throws")) { const r = covers(JSON.parse(x[i]), JSON.parse(y[i])); if (r) bad = `hint ${r.slice(-220)}` }
   }
   if (bad) wrong.push([f, bad]); else same++
 }

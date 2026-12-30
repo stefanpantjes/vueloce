@@ -29,9 +29,25 @@ import vueloce, { cssCache } from "vite-plugin-vueloce"
 
 css: { postcss: { plugins: cssCache(() => [tailwindcss()]) } }
 ```
+Through the Vite plugin of Tailwind (`@tailwindcss/vite`) it is:
+```js
+plugins: [vueloce(vue()), cssCache(tailwindcss())]
+```
 Are your PostCSS plugins in a file of their own? Then name it, so that a change in it counts: `cssCache(() => plugins(), { cache: { files: ["my-postcss.js"] } })`.
 
 `VUELOCE=0 npm run build` builds without it.
+
+**A faster first build:** Tailwind looks for class names in all files of the project that Git does not ignore, so also in finished files in `public`. When that is most of what it reads, Vueloce says so. A line in your CSS leaves them out: `@source not "../../public";`. Look first whether any class is only named there.
+
+## Mistakes it finds
+Vue's build says nothing about a prop that does not exist. Vueloce does, when it is nearly one that does:
+```
+Page.vue:12 <Card> has no prop `titel`, did you mean `title`?
+Page.vue:14 <Card> has no event `selectd`, did you mean `selected`?
+Page.vue:15 there is no component <Pannel>, did you mean <Panel>?
+Page.vue:20 there is no `amuont` in this component, did you mean `amount`?
+```
+Also for `<script setup>` and types written out in `defineProps<{ ... }>()`. The dev server says it too, except the last kind. It is silent when it cannot be sure, such as with mixins, `$attrs`, or a component that passes everything on to another. A warning never stops the build, and `check: false` turns it off.
 
 ## What it gains
 One app with 862 components, 779 of them compiled by Vueloce, on an Apple M6 with Vite 8.3.8. Median of seven rounds, in turn:
@@ -45,7 +61,7 @@ One app with 862 components, 779 of them compiled by Vueloce, on an Apple M6 wit
 - Measured just before this became a package of its own.
 - These builds were also without the sizes after gzip (`build.reportCompressedSize: false`).
 - A first build has nothing to reuse yet: there only the compiler makes a difference. Nothing is kept in CI, unless you set `cache`.
-- An app with mostly `<script setup>` gains next to nothing from the compiler, but it does from the CSS. One with 112 components, 105 of them with `<script setup>`: 1.10 s without Vueloce, 1.12 s for the first build and 0.65 s for later ones.
+- An app with mostly `<script setup>` gains next to nothing from the compiler, but it does from the CSS. One with 112 components, 105 of them with `<script setup>`: about 0.9 s without Vueloce, 0.05 to 0.1 s more for the first build, and 0.5 s for later ones.
 
 ## What it supports
 | | |
@@ -57,10 +73,10 @@ One app with 862 components, 779 of them compiled by Vueloce, on an Apple M6 wit
 
 On anything else, the Vue plugin does all the work.
 
-**These components go to Vue's own compiler:** those with `<script setup>`, TypeScript, `<style>`, `v-once`, `v-memo` or `v-pre`, with files from the project in `src`, with changing names such as `:[name]`, or with a loop or `try` in an event. All of them do too when the Vue plugin has settings that Vueloce does not know, such as `delimiters`; it then says so. Server rendering is always done by Vue.
+**These components go to Vue's own compiler:** those with `<script setup>`, TypeScript, `<style module>`, `<style src>` or `v-bind()` in a style, `v-once`, `v-memo` or `v-pre`, with files from the project in `src`, with changing names such as `:[name]`, or with a loop or `try` in an event. All of them do too when the Vue plugin has settings that Vueloce does not know, such as `delimiters`; it then says so. Server rendering is always done by Vue.
 
 ## What is different
-- **Pages update a little slower.** Vue's compiler also marks what cannot change, and Vueloce does not. With 300 rows an update took 1.5 ms instead of 1.3. For the dev server only: `command === "serve" ? vueloce(vue()) : vue()`.
+- Pages update nearly as fast as with Vue's compiler: a change in a list of 300 rows took 0.18 to 0.19 ms instead of 0.18, without a browser (jsdom). What Vue has to look at is marked in the same way, but attributes that never change are not kept apart.
 - Source maps are by line for the script, and point to `<template>` for the rest.
 - Comments in templates are always left out, also in development.
 
@@ -71,16 +87,17 @@ On anything else, the Vue plugin does all the work.
 |---|---|
 | `cache` | `false` keeps nothing. `{ dir, files }`: where results are kept (`node_modules/.cache/vueloce`), and more files that decide how things are made. Lock files and the configs of Vite, PostCSS and Tailwind always count |
 | `root` | The folder of the project. By default where Vite was started |
+| `check` | `false` says nothing about mistakes |
 | `count` | An object that gets how many components were compiled: `{ native, vue }` |
 
 ## Does it make the same as Vue?
 ```
 node scripts/compare.mjs <your project> <folder with components> [--preserve] [--custom=my-element]
 ```
-runs the render functions of both compilers with the same made-up data, and compares all they give: elements, props, slots, and what each event does. `--preserve` is for whitespace `"preserve"`. Please report what differs.
+runs the render functions of both compilers with the same made-up data, and compares all they give: elements, props, slots, what each event does, and whether Vue is told about all that can change. `--preserve` is for whitespace `"preserve"`. Please report what differs.
 
 ## Work on it
-`npm test` runs the tests. The compiler is [compiler/vueloce.mite](compiler/vueloce.mite), written in Mite, a language that is not public yet. The programs in `bin` are made from it with `scripts/build.sh`, on a Mac with Docker.
+`npm test` runs the tests. One of them makes 1,500 random components, changes what they show, and compares the page with that of Vue's compiler after each change; `COUNT=5000 FROM=9000 node --test test/random.test.mjs` tries others. The compiler is [compiler/vueloce.mite](compiler/vueloce.mite), written in Mite, a language that is not public yet. The programs in `bin` are made from it with `scripts/build.sh`, on a Mac with Docker.
 
 ## License
 [MIT](LICENSE). The compiler follows the rules, and has the lists of tags, of [Vue](https://github.com/vuejs/core), which is MIT too: Copyright (c) 2018-present, Yuxi (Evan) You.
