@@ -5,12 +5,46 @@ export function chance(seed) {
   return { n, one: a => a[n(a.length)], maybe: (k = 2) => n(k) === 0 }
 }
 
-export function component(seed) {
+// The same state as below, in <script setup>. Each name is of another kind for the compiler: a ref, maybe one, a let, a prop or a const
+const SETUP = `<script setup>
+import { computed, reactive, ref, shallowRef as shallow } from "vue"
+import Box from "./Box.vue"
+import { vMark, maybe, useState, rows } from "./state.js"
+const props = defineProps({
+  title: { type: String, default: "prop" },
+  "sub-title": String, // the last one
+})
+const emit = defineEmits(["done"])
+const a = ref(1)
+const { b, names } = useState()
+const s = maybe(ref("fig"))
+let on = ref(true)
+let count = 0
+const one = shallow("head")
+const map = ref({ p: 1, q: 2 })
+const list = maybe(ref(rows()))
+const form = reactive({ deep: { x: 1 } })
+const twice = computed(() => a.value * 2)
+const plus = 5
+const r0 = ref(null)
+let r1 = ref()
+const text = x => \`<\${x}>\`
+function go() {
+  count++
+  emit("done", a.value)
+}
+async function later() { await 1 }
+defineExpose({ a, b, s, on, one, names, map, list, r0, r1 })
+</script>
+`
+
+export function component(seed, setup = false) {
   const { n, one, maybe } = chance(seed)
   let ids = 0
-  const value = v => one(["a", "b", "s", "on", "list.length", "a + b", "a > 1 ? s : 'none'", "`${s}-${a}`", "text(a)", "'fixed'", "7", ...v, ...v.map(x => `${x} + s`)])
+  const value = v => one([...(setup ? ["twice", "plus", "title", "props.title", "form.deep.x", "count", "Math.max(a, b)", "((x, y = b) => x + y + a)(b)", "{ a, s }.a", "$props.title"] : []), "a", "b", "s", "on", "list.length", "a + b", "a > 1 ? s : 'none'", "`${s}-${a}`", "text(a)", "'fixed'", "7", ...v, ...v.map(x => `${x} + s`)])
   const cond = v => one(["on", "a > 1", "a % 2", "s", "!on", "list.length > 1", "b === a", ...v.map(x => `${x} != 2`)])
   const attr = v => one([
+    ...(setup ? [() => `@click="a--"`, () => `@click="on = !on, b += 2"`, () => `@click="count++; s = count + 'n'"`, () => `@mouseover="() => { form.deep.x = b; ++count }"`, () => `@click="go"`, () => `@click.stop="go"`, () => `@mouseover="e => { b--; count = on ? a : b }"`] : []),
     () => `:title="${value(v)}"`, () => `:class="{ x: ${cond(v)}, y: on }"`, () => `class="k" :class="[s, ${cond(v)} ? 'p' : 'q']"`, () => `:style="{ width: a + 'px' }"`, () => `style="color: red" :style="{ height: b + 'px' }"`,
     () => `v-bind="{ 'data-x': ${value(v)}, id: s }"`, () => `:data-n="${value(v)}"`, () => `class="fixed two"`, () => `@click="a++"`, () => `@click="s = ${value(v)}"`, () => `@mouseover="b = a"`, () => `@custom.once="on = !on"`, () => `v-show="${cond(v)}"`, () => `v-mark="${value(v)}"`, () => `:key="${value(v)}"`, () => `ref="r${n(3)}"`, () => `v-on="{ focus: go }"`, () => `:hidden="${cond(v)}"`,
   ])()
@@ -39,10 +73,11 @@ export function component(seed) {
     () => loop(v, (f, key, w) => box(w, deep, ` ${f} :key="${key}"`)),
     () => box(v, deep), () => box(v, deep), () => `<slot name="${one(["x", "y"])}" :n="${value(v)}">${maybe() ? kids(v, deep) : ""}</slot>`, () => `<slot v-if="${cond(v)}" />`,
     () => `<component :is="on ? 'Box' : 'i'"${attrs(v, /^(:key|v-|ref|@|:hidden)/)}>${text(v)}</component>`,
-    () => `<input v-model="${one(["s", "a"])}">`, () => `<select v-model="s"><option v-for="o in names" :key="o" :value="o">{{ o }}</option></select>`, () => `<p v-html="s"${attrs(v, /^(v-|:key)/)}></p>`, () => `<p v-text="${value(v)}"></p>`,
+    () => `<input v-model="${one(setup ? ["s", "a", "count", "form.deep.x", "on"] : ["s", "a"])}">`, () => `<select v-model="s"><option v-for="o in names" :key="o" :value="o">{{ o }}</option></select>`, () => `<p v-html="s"${attrs(v, /^(v-|:key)/)}></p>`, () => `<p v-text="${value(v)}"></p>`,
     () => `<svg${attrs(v, /^(v-|ref|:hidden)/)}><g v-if="${cond(v)}"><path :d="s" /></g></svg>`, () => `<KeepAlive><Box v-if="${cond(v)}" label="kept" /></KeepAlive>`, () => `<pre>  {{ s }}\n   ${text(v)}</pre>`,
   ])()
-  return `<template>\n${maybe(4) ? kids([], 0) : plain([], 0)}\n</template>\n\n<script>\nexport default {}\n</script>\n`
+  const template = `<template>\n${maybe(4) ? kids([], 0) : plain([], 0)}\n</template>\n`
+  return setup ? SETUP + "\n" + template : template + "\n<script>\nexport default {}\n</script>\n"
 }
 
 const words = ["fig", "", "x", "y", "head", "a<b"]

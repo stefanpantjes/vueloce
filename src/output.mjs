@@ -4,7 +4,7 @@ import { createHash } from "node:crypto"
 // The script stands on the same lines as in the file. What comes behind it is made from the template
 export function lineMap(js, id, source) {
   const lines = s => s.split("\n").length - 1
-  const start = js.match(/^\n*/)[0].length, end = lines(js.slice(0, js.lastIndexOf("\nimport { ")))
+  const start = js.match(/^\n*/)[0].length, at_ = js.lastIndexOf("\nreturn (_ctx, _cache) => {"), end = lines(js.slice(0, at_ < 0 ? js.lastIndexOf("\nimport { ") : at_))
   const at = source.search(/^<template>/m), template = at < 0 ? 0 : lines(source.slice(0, at))
   const out = []
   let before = 0

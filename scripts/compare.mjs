@@ -11,14 +11,14 @@ const flags = process.argv.slice(2).filter(a => a.startsWith("--")), [project, .
 const keep = flags.includes("--preserve"), custom = flags.find(f => f.startsWith("--custom="))?.slice(9).split(",") ?? []
 const exe = process.env.VUELOCE_PROGRAM ?? fileURLToPath(new URL(`../bin/vueloce-${process.platform}-${process.arch}`, import.meta.url))
 const need = createRequire(join(resolve(project), "package.json"))
-const { parse, compileTemplate } = need("@vue/compiler-sfc")
+const { parse, compileTemplate, compileScript, babelParse } = need("@vue/compiler-sfc")
 const { normalizeClass, normalizeStyle } = need("@vue/shared")
 const SEEDS = 8
 
 const walk = p => statSync(p).isDirectory() ? readdirSync(p).filter(f => f !== "node_modules").flatMap(f => walk(join(p, f))) : p.endsWith(".vue") ? [resolve(p)] : []
 const files = paths.flatMap(walk)
 const input = files.map(f => JSON.stringify([f, custom.join(" "), readFileSync(f, "utf8"), "x"]) + "\n").join("")
-const run = spawnSync(exe, keep ? ["preserve"] : [], { input, maxBuffer: 1 << 30 })
+const run = spawnSync(exe, ["inline", ...(keep ? ["preserve"] : [])], { input, maxBuffer: 1 << 30 })
 const mine = new Map()
 for (let i = 0, b = run.stdout, f = 0; f < files.length; f++) {
   const e = b.indexOf(10, i)
@@ -107,7 +107,10 @@ const props = p => {
 }
 // With `hints` also what Vue is told about what can change
 let hints = false
-const made = block => (type, p, children, flag = 0, names = []) => ({ type, props: props(p), children: children ?? null, ...(hints ? { hint: { flag, names: names ?? [], block } } : {}) })
+// Handlers that were there in the round before: one that stays the same needs no hint
+let handlers = new WeakSet()
+const kept = p => p && !pathOf(p) && !p.$ ? Object.keys(p).filter(k => /^on[A-Z]/.test(k) && [p[k]].flat().every(f => { const was = Object(f) === f && handlers.has(f); if (Object(f) === f) handlers.add(f); return was || round === "" })) : []
+const made = block => (type, p, children, flag = 0, names = []) => ({ type, props: props(p), children: children ?? null, ...(hints ? { hint: { flag, names: names ?? [], block, kept: kept(p) } } : {}) })
 const vnode = made(false), inBlock = made(true)
 const each = (src, f) => {
   if (typeof src === "number") return Array.from({ length: src }, (_, i) => f(i + 1, i))
@@ -117,6 +120,7 @@ const each = (src, f) => {
   return []
 }
 const known = {
+  isRef: x => refs.has(x), unref: x => refs.has(x) ? x.value : x,
   openBlock() {}, setBlockTracking() {},
   createVNode: vnode, createElementVNode: vnode, createBlock: inBlock, createElementBlock: inBlock,
   createTextVNode: (t = " ", flag = 0) => ({ text: t, ...(hints ? { hint: { flag, names: [], block: false } } : {}) }), createCommentVNode: t => ({ comment: t }),
@@ -148,15 +152,50 @@ function covers(vue, ours, at = "") {
       // A list that never changes may be seen as one that does
       if (!(list(b.flag) === list(a.flag) || (list(a.flag) === 64 && list(b.flag)))) return `${at}: list ${a.flag}, ours ${b.flag}`
     } else {
-      // What is a block is looked at anyway, so there a ref or directive needs no hint
-      const need = a.flag & ~((all(b.flag) ? 2 | 4 | 8 : 0) | (b.block ? 512 : 0))
-      if (need & ~b.flag) return `${at}: hint ${a.flag}, ours ${b.flag}`
-      if (!all(b.flag) && a.names.some(n => !b.names.includes(n))) return `${at}: props ${a.names}, ours ${b.names}`
+      // What is a block or has another hint is looked at anyway, so there a ref or directive needs none
+      const need = a.flag & ~((all(b.flag) ? 2 | 4 | 8 : 0) | (b.block || b.flag > 0 ? 512 : 0))
+      const lost = all(b.flag) ? [] : a.names.filter(n => !b.names.includes(n) && !b.kept?.includes(n))
+      if (need & ~b.flag & ~(lost.length ? 0 : 8)) return `${at}: hint ${a.flag}, ours ${b.flag}`
+      if (lost.length) return `${at}: props ${a.names}, ours ${b.names}`
     }
     if (a.block && !b.block) return `${at}: no block`
   }
   if ("_" in vue && !(ours._ === vue._ || ours._ === 2)) return `${at}: slots ${vue._}, ours ${ours._}`
   for (const k of Object.keys(vue)) if (k !== "hint" && k !== "_") { const r = covers(vue[k], ours[k], `${at}.${k}${vue.type ? `<${JSON.stringify(vue.type).slice(1, 30)}>` : ""}`); if (r) return r }
+}
+
+// ---------- <script setup>: the script has to be the same code, and the template in it is run with made-up refs and names
+const refs = new Set()
+function ref(name) {
+  const r = { get value() { return value("ref " + name) }, set value(v) { log.push(`ref ${name} = ${JSON.stringify(show(v))}`) }, [PATH]: "ref " + name }
+  refs.add(r)
+  return r
+}
+const plain = n => Array.isArray(n) ? n.map(plain) : n && typeof n === "object" && n.type ? Object.fromEntries(Object.entries(n).filter(([k]) => !["start", "end", "loc", "extra", "leadingComments", "trailingComments", "innerComments", "errors"].includes(k)).map(([k, v]) => [k, plain(v)])) : n
+const MACRO = /^define(Props|Emits|Expose)$/
+function parts(code) {
+  const { body } = babelParse(code, { sourceType: "module" }).program
+  const imports = body.filter(n => n.type === "ImportDeclaration" && !/^data:|vue&type=style/.test(n.source.value))
+  const names = imports.flatMap(n => n.specifiers.map(s => [n.source.value, s.imported?.name ?? s.imported?.value ?? s.type, s.local.name].join(" "))).filter(s => !/ _\w+$/.test(s) && !MACRO.test(s.split(" ")[2])).sort()
+  const main = body.find(n => n.type === "VariableDeclaration" && n.declarations[0].id.name === "_sfc_main").declarations[0].init
+  const object = main.type === "CallExpression" ? main.arguments.at(-1) : main, get = k => object.properties.find(p => p.key?.name === k)
+  const setup = get("setup"), all = setup.body.body, last = all.at(-1)
+  if (last.type !== "ReturnStatement") throw new Error("no template in setup()")
+  const script = all.slice(0, -1).filter(n => n.type !== "EmptyStatement" && !(n.type === "ExpressionStatement" && /^__(props|emit)$/.test(n.expression.name)))
+  return {
+    script: JSON.stringify([names, [...new Set(imports.map(n => n.source.value))].filter(s => s !== "vue"), plain(script), plain(get("props")?.value), plain(get("emits")?.value), get("__name").value.value, setup.async, setup.params.length]),
+    render: code.slice(last.argument.start, last.argument.end),
+    helpers: imports.filter(n => n.source.value === "vue").flatMap(n => n.specifiers).filter(s => s.local.name[0] === "_").map(s => `${s.imported.name}: ${s.local.name}`),
+  }
+}
+function inSetup({ render, helpers }, bindings) {
+  const names = Object.keys(bindings).filter(n => bindings[n].startsWith("setup") || bindings[n] === "literal-const")
+  const make = new Function("Vue", "__props", "__emit", ...names, `const { ${helpers.join(", ")} } = Vue\nreturn ${render}`)
+  return (ctx, cache) => {
+    // Once for both rounds, as in an app: what a handler changes is there in the next
+    if (!cache.made) cache.made = make(Vue, context(), fake("emit"), ...names.map(n => bindings[n] === "setup-ref" ? ref(n) : /const$/.test(bindings[n]) ? fake(n) : hash("is ref" + n) % 2 ? ref(n) : fake(n)))
+    return cache.made(ctx, cache)
+  }
 }
 
 function load(code, name) {
@@ -166,6 +205,8 @@ function load(code, name) {
 function result(render, s) {
   seed = s
   log = []
+  refs.clear()
+  handlers = new WeakSet()
   // Twice with the same cache and other values from slots: a handler that was kept wrongly has the old ones then
   const cache = []
   return ["", "b"].map(r => { round = r; try { return clean(show(render(context(), cache))) } catch (e) { return `throws ${e.name}` } }).join("\n")
@@ -174,12 +215,22 @@ let same = 0, wrong = [], threw = 0, tries = 0
 const options = { whitespace: keep ? "preserve" : "condense", comments: false, isCustomElement: t => custom.includes(t) }
 for (const [f, code] of mine) {
   const { descriptor: d } = parse(readFileSync(f, "utf8"), { filename: f, templateParseOptions: options })
+  const compilerOptions = { ...options, hoistStatic: false, scopeId: d.styles.some(s => s.scoped) ? "data-v-x" : undefined }
+  let a, b, bad
+  if (d.scriptSetup) {
+    try {
+      const vue = compileScript(d, { id: "x", isProd: true, inlineTemplate: true, genDefaultAs: "_sfc_main", hoistStatic: false, templateOptions: { scoped: d.styles.some(s => s.scoped), slotted: d.slotted, transformAssetUrls: false, compilerOptions } })
+      const x = parts(vue.content), y = parts(code)
+      if (x.script !== y.script) { let i = 0; while (x.script[i] === y.script[i]) i++; bad = `script, Vue  …${x.script.slice(Math.max(0, i - 120), i + 120)}\n    script, Ours …${y.script.slice(Math.max(0, i - 120), i + 120)}` }
+      a = inSetup(x, vue.bindings)
+      b = inSetup(y, vue.bindings)
+    } catch (e) { wrong.push([f, "does not parse: " + e.message.slice(0, 300)]); continue }
+  } else {
   const theirs = compileTemplate({ source: d.template.content, ast: d.template.ast, filename: f, id: "x", isProd: true, scoped: d.styles.some(s => s.scoped), slotted: d.slotted, transformAssetUrls: false,
-    compilerOptions: { ...options, hoistStatic: false, scopeId: d.styles.some(s => s.scoped) ? "data-v-x" : undefined } })
+    compilerOptions })
   if (theirs.errors.length) { wrong.push([f, "only Vue refuses it: " + (theirs.errors[0].message ?? theirs.errors[0])]); continue }
-  let a, b
   try { a = load(theirs.code, "render"); b = load(code.slice(code.lastIndexOf("\nimport {") + 1), "_sfc_render") } catch (e) { wrong.push([f, "does not parse: " + e.message]); continue }
-  let bad
+  }
   for (let s = 0; s < SEEDS && !bad; s++) {
     const x = result(a, s), y = result(b, s)
     tries++

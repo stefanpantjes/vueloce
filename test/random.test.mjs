@@ -11,8 +11,10 @@ for (const n of ["window", "document", "Element", "SVGElement", "Node", "HTMLEle
 globalThis.window = window
 // Vue compares the time of an event with that of its listener, in whole milliseconds: this way that is not left to chance
 let now = 1e12
+// Vue says it when a random <p> stands in another one
+console.warn = () => {}
 Date.now = () => ++now
-const Vue = await import("vue"), { compileTemplate, parse } = await import("vue/compiler-sfc")
+const Vue = await import("vue"), { compileScript, compileTemplate, parse } = await import("vue/compiler-sfc")
 const program = process.env.VUELOCE_PROGRAM ?? fileURLToPath(new URL(`../bin/vueloce-${process.platform}-${process.arch}`, import.meta.url))
 const COUNT = +(process.env.COUNT ?? 1500), FROM = +(process.env.FROM ?? 1), CHANGES = 14
 
@@ -21,13 +23,23 @@ const Plain = { ...Vue, openBlock() {}, setBlockTracking() {}, createElementBloc
 const load = (code, name, lib = Vue) => new Function("Vue", code.replace(/^import \{([^}]*)\} from "vue"/gm, (_, l) => `const {${l.replace(/ as /g, ": ")}} = Vue`).replace(/^export function/gm, "function").replace(/^export default .*/gm, "") + `\nreturn ${name}`)(lib)
 const Box = Vue.defineComponent({ props: ["label", "modelValue"], emits: ["pick", "update:modelValue"], data: () => ({ n: 0 }), render() { const s = this.$slots, p = { n: this.n, up: "up" }; return Vue.h("article", { onClick: () => { this.n++ } }, [String(this.label), String(this.modelValue ?? ""), s.head?.(p), s.default?.(p), s.tail?.(p), s.x?.(p)]) } })
 
+const mark = (el, { value }) => { el.setAttribute("mark", value) }
+/** A component with <script setup>, as the module that it is. */
+function whole(code, lib = Vue) {
+  const files = { vue: lib, "./Box.vue": { default: Box }, "./state.js": { vMark: mark, maybe: x => x, useState: () => ({ b: Vue.ref(2), names: Vue.ref(["head", "x"]) }), rows: () => state().list } }
+  const names = l => l.replace(/ as /g, ": ")
+  const js = code.replace(/^import \{([^}]*)\} from ("[^"]*");?/gm, (_, l, f) => `const {${names(l)}} = files[${f}]`).replace(/^import (\w+) from ("[^"]*");?/gm, (_, n, f) => `const ${n} = files[${f}].default`).replace(/^export default /m, "return ")
+  return new Function("files", js.includes("\nreturn _sfc_main") ? js : js + "\nreturn _sfc_main")(files)
+}
+
 // Vue itself can stop on a random component: then both have to, at the same moment
 async function live(render, seed) {
+  const setup = typeof render !== "function"
   const box = document.createElement("div"), said = []
   const app = Vue.createApp({ render: () => Vue.h(App, { ref: "app" }, { x: p => [`x${p.n}`], default: () => [Vue.h("u", "slot")] }) })
-  const App = { data: state, methods: { text: x => `<${x}>`, go() {} }, components: { Box }, directives: { mark: (el, { value }) => { el.setAttribute("mark", value) } }, render }
+  const App = setup ? { ...render, components: { Box }, directives: { mark } } : { data: state, methods: { text: x => `<${x}>`, go() {} }, components: { Box }, directives: { mark }, render }
   app.config.warnHandler = app.config.errorHandler = m => said.push(String(m?.message ?? m).split("\n")[0])
-  const out = [], show = () => { out.push(box.innerHTML + "|" + [...box.querySelectorAll("input,select")].map(e => e.value).join() + "|" + Object.keys(v.$refs).sort().map(k => k + (v.$refs[k]?.tagName ?? v.$refs[k]?.length ?? "")).join()) }
+  const out = [], show = () => { out.push(box.innerHTML + "|" + [...box.querySelectorAll("input,select")].map(e => e.value).join() + "|" + Object.keys(v.$refs).sort().map(k => k + (v.$refs[k]?.tagName ?? v.$refs[k]?.length ?? "")).join() + (setup ? [v.r0, v.r1].map(r => r?.tagName ?? r?.length ?? "-") : "")) }
   let v
   now = 1e12
   try {
@@ -43,23 +55,27 @@ async function live(render, seed) {
   return [out, [...new Set(said)].sort()]
 }
 
-test(`${COUNT} random components are the same after each change`, async () => {
-  const seeds = Array.from({ length: COUNT }, (_, i) => FROM + i), sources = seeds.map(component)
-  const r = spawnSync(program, [], { input: sources.map(s => JSON.stringify(["/App.vue", "", s, ""]) + "\n").join(""), maxBuffer: 1 << 30 }).stdout
+for (const setup of [false, true]) test(`${COUNT} random components${setup ? " with <script setup>" : ""} are the same after each change`, async () => {
+  const seeds = Array.from({ length: COUNT }, (_, i) => FROM + i), sources = seeds.map(n => component(n, setup))
+  const r = spawnSync(program, ["inline"], { input: sources.map(s => JSON.stringify(["/App.vue", "", s, ""]) + "\n").join(""), maxBuffer: 1 << 30 }).stdout
   let i = 0, done = 0, theirs = 0, refused = {}, differ = []
   for (const [k, seed] of seeds.entries()) {
     const e = r.indexOf(10, i), l = r.toString("utf8", i, e), yes = l.startsWith("yes ")
     const code = yes ? r.toString("utf8", e + 1, e + 1 + +l.slice(4)) : ""
     i = e + 1 + (yes ? +l.slice(4) : 0)
     const { descriptor: d } = parse(sources[k], { filename: "App.vue", templateParseOptions: { comments: false } })
-    const vue = compileTemplate({ source: d.template.content, ast: d.template.ast, filename: "App.vue", id: "x", isProd: true, transformAssetUrls: false, compilerOptions: { comments: false, hoistStatic: false } })
+    const compilerOptions = { comments: false, hoistStatic: false }, errors = []
+    const vue = setup ? { errors } : compileTemplate({ source: d.template.content, ast: d.template.ast, filename: "App.vue", id: "x", isProd: true, transformAssetUrls: false, compilerOptions })
+    if (setup) try { vue.code = compileScript(d, { id: "x", isProd: true, inlineTemplate: true, hoistStatic: false, genDefaultAs: "_sfc_main", templateOptions: { transformAssetUrls: false, compilerOptions } }).content } catch (e) { errors.push(e) }
     if (vue.errors.length) continue
     if (!yes) { const why = l.replace(/^no \d+: /, "").replace(/`[^`]*`/g, "…"); refused[why] = (refused[why] ?? 0) + 1; continue }
-    const [a, b] = [await live(load(vue.code, "render"), seed), await live(load(code.slice(code.lastIndexOf("\nimport {") + 1), "_sfc_render"), seed)]
+    const theirCode = lib => setup ? whole(vue.code, lib) : load(vue.code, "render", lib)
+    const [a, b] = [await live(theirCode(Vue), seed), await live(setup ? whole(code) : load(code.slice(code.lastIndexOf("\nimport {") + 1), "_sfc_render"), seed)]
     done++
     let at = a[0].findIndex((h, j) => h !== b[0][j])
     if (at >= 0) {
-      const right = await live(load(vue.code.replace(/, _: \d( \/\*.*?\*\/)?/g, "").replace(/_: \d( \/\*.*?\*\/)?,?/g, ""), "render", Plain), seed)
+      vue.code = vue.code.replace(/, _: \d( \/\*.*?\*\/)?/g, "").replace(/_: \d( \/\*.*?\*\/)?,?/g, "")
+      const right = await live(theirCode(Plain), seed)
       if (right[0].every((h, j) => h === b[0][j])) { theirs++; at = -1; a[1] = b[1] }
     }
     if (at >= 0) differ.push({ seed, step: at, vue: a[0][at], ours: b[0][at], source: sources[k] })

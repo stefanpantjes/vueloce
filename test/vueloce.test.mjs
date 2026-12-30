@@ -40,8 +40,7 @@ test("there is a program for this system", () => assert.ok(existsSync(program), 
 for (const flags of [[], ["--preserve"]])
   test(`gives what Vue's compiler gives ${flags}`, () => {
     const r = spawnSync("node", ["scripts/compare.mjs", ".", "test/fixtures", ...flags], { cwd: root, encoding: "utf8" })
-    // Setup.vue is left to Vue
-    assert.match(r.stdout, /^6 components: 5 the same, 0 different, 1 left/, r.stdout + r.stderr)
+    assert.match(r.stdout, /^7 components: 7 the same, 0 different, 0 left/, r.stdout + r.stderr)
   })
 
 test("an app does the same in a page", async () => {
@@ -51,7 +50,7 @@ test("an app does the same in a page", async () => {
     // Outside production Vue keeps comments in a template, and we never do
     const vue = vuePlugin({ template: { compilerOptions: { comments: false } } })
     await run(dir, [ours ? vueloce(vue, { root: dir, cache: cache(dir), count }) : vue], { define: { "process.env.NODE_ENV": '"production"' } })
-    if (ours) assert.deepEqual(count, { native: 2, vue: 1 })
+    if (ours) assert.deepEqual(count, { native: 3, vue: 0 })
     const { window } = new JSDOM("<body></body>", { pretendToBeVisual: true })
     const names = ["window", "document", "Element", "SVGElement", "Node", "HTMLElement", "MathMLElement", "Event", "ShadowRoot"]
     const old = names.map(n => globalThis[n])
@@ -111,8 +110,9 @@ test("VUELOCE=0 changes nothing", () => {
 
 test("settings it does not know are left to Vue", async () => {
   for (const [options, native] of [
-    [{}, 2],
-    [{ template: { compilerOptions: { whitespace: "preserve", isCustomElement: t => t === "x-y" } } }, 2],
+    [{}, 3],
+    [{ script: { hoistStatic: false } }, 2],
+    [{ template: { compilerOptions: { whitespace: "preserve", isCustomElement: t => t === "x-y" } } }, 3],
     [{ template: { compilerOptions: { delimiters: ["[[", "]]"] } } }, 0],
     [{ template: { transformAssetUrls: { img: ["data-src"] } } }, 0],
     [{ customElement: true }, 0],

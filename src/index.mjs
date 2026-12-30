@@ -16,8 +16,7 @@ export { cssCache } from "./tailwind.mjs"
 /** The versions of Vue of which the output was compared with that of Vue's own compiler. */
 export const TESTED = { from: [3, 5, 40], before: [3, 6, 0] }
 
-// Always left to Vue, so there is no need to ask
-const NEVER = /<script\b[^>]*\bsetup\b/
+const SETUP = /<script\b[^>]*\bsetup\b/
 
 const program = fileURLToPath(new URL(`../bin/vueloce-${process.platform}-${process.arch}`, import.meta.url))
 
@@ -42,10 +41,10 @@ export default function vueloce(vue, options = {}) {
   const hook = vue.transform.handler ? vue.transform : { handler: vue.transform }
   const transform = hook.handler
   const handler = async function (code, id, ...rest) {
-    if (id.endsWith(".vue") && state.on && !rest[0]?.ssr && !NEVER.test(code) && !ask.leaves(code)) {
+    if (id.endsWith(".vue") && state.on && !rest[0]?.ssr && (ask.inline || !SETUP.test(code)) && !ask.leaves(code)) {
       // One more only when there is work for it: starting a program takes longer than compiling a few components
       let w = workers.reduce((a, b) => b.busy < a.busy ? b : a, { busy: Infinity })
-      if (w.busy >= 8 && workers.length < Math.min(4, availableParallelism())) workers.push(w = worker(program, ask.keep ? ["preserve"] : []))
+      if (w.busy >= 8 && workers.length < Math.min(4, availableParallelism())) workers.push(w = worker(program, [ask.keep && "preserve", ask.inline && "inline"].filter(Boolean)))
       const js = await w.ask(JSON.stringify([id, ask.custom(code), code, ask.id(id, code)])).catch(e => {
         if (state.on) this.warn(`${e.message}. The Vue plugin does the rest`)
         state.on = false
@@ -107,7 +106,7 @@ export default function vueloce(vue, options = {}) {
 }
 
 /** What the settings of the Vue plugin mean for the native compiler. */
-function questions({ template = {}, features = {}, customElement, include, exclude }, { root, isProduction }) {
+function questions({ template = {}, features = {}, script = {}, customElement, include, exclude }, { root, isProduction, command }) {
   const { whitespace, isCustomElement, comments, ...compiler } = template.compilerOptions ?? {}
   const { compilerOptions, transformAssetUrls: urls, ...other } = template
   const set = o => Object.keys(o).filter(k => o[k] !== undefined && !(Array.isArray(o[k]) && !o[k].length))
@@ -122,6 +121,8 @@ function questions({ template = {}, features = {}, customElement, include, exclu
   return {
     why: unknown.length ? `${unknown.join(", ")} ${unknown.length > 1 ? "are" : "is"} not supported` : undefined,
     keep: whitespace === "preserve",
+    // Only in a build does Vue put the template inside setup(), and that is the only way we know
+    inline: command === "build" && !set(script).length,
     leaves: code => absolute && (/[\s"'](src|poster|srcset)\s*=\s*["']?\s*\//.test(code) || (/<(image|use)\b/.test(code) && /[\s"'](xlink:)?href\s*=\s*["']?\s*\//.test(code))),
     // The id of scoped styles, as the Vue plugin makes it. It reads the file itself for the styles, so it has to be the same
     id: (path, code) => /<style\b[^>]*\bscoped\b/.test(code) && !features.componentIdGenerator && read(path) === code ? createHash("sha256").update(relative(root, path).replaceAll("\\", "/") + (isProduction ? code : "")).digest("hex").slice(0, 8) : "",
