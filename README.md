@@ -44,8 +44,8 @@ One app with 862 components, 779 of them compiled by Vueloce, on an Apple M6 wit
 
 - Measured just before this became a package of its own.
 - These builds were also without the sizes after gzip (`build.reportCompressedSize: false`).
-- A first build has nothing to reuse yet, and gains less. Nothing is kept in CI, unless you set `cache`.
-- An app with mostly `<script setup>` gains next to nothing from the compiler.
+- A first build has nothing to reuse yet: there only the compiler makes a difference. Nothing is kept in CI, unless you set `cache`.
+- An app with mostly `<script setup>` gains next to nothing from the compiler, but it does from the CSS. One with 112 components, 105 of them with `<script setup>`: 1.10 s without Vueloce, 1.12 s for the first build and 0.65 s for later ones.
 
 ## What it supports
 | | |

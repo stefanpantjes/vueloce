@@ -67,11 +67,10 @@ function cached(plugins, { dir, root, base }, inner, count) {
   const { Scanner } = inner("@tailwindcss/oxide")
   let tailwind
   const load = () => tailwind ??= import(pathToFileURL(inner.resolve("@tailwindcss/node")))
-  const searchedFiles = sources => { const s = new Scanner({ sources }); s.scan(); return s.files }
   const scan = sources => new Scanner({ sources }).scan().sort()
 
   // The project is searched on another thread, from the start of the build, in the places of the last time
-  const early = new Map(), live = new Map()
+  const early = new Map(), live = new Map(), own = new WeakSet()
   const last = join(dir, "css", hash(base) + ".last")
   const ahead = json(last)
   if (ahead) early.set(ahead.file, { sources: JSON.stringify(ahead.sources), names: search(inner.resolve("@tailwindcss/oxide"), ahead.sources) })
@@ -83,14 +82,35 @@ function cached(plugins, { dir, root, base }, inner, count) {
     if (ahead) return ahead
     // A dev server comes here after every change: this scanner only reads what changed. As with Tailwind itself, a name
     // that is gone stays until the server starts again
-    if (!live.has(all)) live.set(all, { scanner: new Scanner({ sources }), names: new Set() })
+    if (!live.has(all)) {
+      live.set(all, { scanner: new Scanner({ sources }), names: new Set() })
+      own.add(live.get(all).scanner)
+    }
     const { scanner, names } = live.get(all)
     for (const n of scanner.scan()) names.add(n)
     return [...names].sort()
   }
 
   // The same plugins every time: Tailwind remembers what it made before
-  let system, chain
+  let system, chain, turn
+  /** What Tailwind finds from here on, when it looks for names itself. */
+  function listen() {
+    const scans = [], real = Scanner.prototype.scan
+    Scanner.prototype.scan = function () {
+      const names = real.call(this)
+      if (!own.has(this)) scans.push({ names: [...names].sort(), files: new Set(this.files) })
+      return names
+    }
+    return { scans, stop: () => { Scanner.prototype.scan = real } }
+  }
+
+  const where = (input, from) => new Promise(done => {
+    const w = new Worker(new URL("./sources.mjs", import.meta.url), { workerData: { tailwind: pathToFileURL(inner.resolve("@tailwindcss/node")).href, input, from, root } })
+    w.once("message", done)
+    w.once("error", () => done(undefined))
+    w.once("exit", () => done(undefined))
+  })
+
   /** Whether one of these names can change the CSS. */
   async function matters(names, input, from) {
     if (names.some(n => n.startsWith("--"))) return true
@@ -142,33 +162,53 @@ function cached(plugins, { dir, root, base }, inner, count) {
         result.messages.push(...again.messages)
         return use(parts)
       }
-      const { compile, Features } = await load()
-      const deps = new Set()
-      const made = await (chain ??= postcss(plugins())).process(input, { from, map: false })
-      // Where Tailwind looks for class names, as its own plugin finds it
-      let sources = null
-      if (/@import|@tailwind|@apply|@reference|@theme|@utility|@plugin|@config/.test(input)) {
-        const t = await compile(input, { base: dirname(from), onDependency: f => deps.add(f) })
-        if (t.features & Features.Utilities) sources = [...(t.root === "none" ? [] : t.root === null ? [{ base: root, pattern: "**/*", negated: false }] : [{ ...t.root, negated: false }]), ...t.sources]
+      // Only CSS that takes in Tailwind has classes from the project in it; @apply and @reference do not
+      const info = /@import|@tailwind/.test(input) ? where(input, from) : undefined
+      const run = () => (chain ??= postcss(plugins())).process(input, { from, map: false })
+      let made, scans
+      if (!info) made = await run()
+      else {
+        // One at a time: otherwise the names that one finds count for the other
+        const before = turn
+        let next
+        turn = new Promise(done => { next = done })
+        await before
+        const heard = listen()
+        try { made = await run() } finally { heard.stop(); next() }
+        scans = heard.scans
       }
       const messages = made.messages.filter(m => /dependency$/.test(m.type)).map(m => ({ ...m, parent: from }))
-      // The files that are searched are in `names`; the others have to stay as they are
-      const searched = new Set(sources ? searchedFiles(sources) : [])
-      for (const m of messages) if (m.type === "dependency" && !searched.has(m.file)) deps.add(m.file)
-      const parts = split(made.root), css = JSON.stringify(parts)
-      const entry = { css: hash(css), deps: [...deps].map(f => [f, fileHash(f)]), sources, names: sources ? scan(sources) : [], messages: messages.filter(m => !searched.has(m.file)) }
-      if (sources) {
-        write(`${file}.css`, css)
-        write(`${file}.json`, JSON.stringify(entry))
-      } else {
-        small.set(key, { ...entry, text: css })
-        later(small)
-      }
+      const parts = split(made.root)
       result.messages.push(...messages)
       use(parts)
+      const keep = (sources, deps, names, searched) => {
+        const css = JSON.stringify(parts)
+        // The files that are searched are in `names`; the others have to stay as they are
+        const all = new Set([...deps, ...messages.filter(m => m.type === "dependency" && !searched.has(m.file)).map(m => m.file)])
+        const entry = { css: hash(css), deps: [...all].map(f => [f, fileHash(f)]), sources, names, messages: messages.filter(m => !searched.has(m.file)) }
+        if (!sources) {
+          small.set(key, { ...entry, text: css })
+          return later(small)
+        }
+        write(`${file}.css`, css)
+        write(`${file}.json`, JSON.stringify(entry))
+        write(last, JSON.stringify({ file, sources }))
+      }
+      if (!info) return keep(null, [], [], new Set())
+      // The build goes on meanwhile. When it cannot be told which names went into this CSS, it is not kept
+      const done = info.then(i => {
+        if (!i) return
+        if (!i.sources) keep(null, i.deps, [], new Set())
+        else if (scans.length === 1) keep(i.sources, i.deps, scans[0].names, scans[0].files)
+      }).finally(() => pending.delete(done))
+      pending.add(done)
     },
   }
 }
+
+// What is still being written down after its CSS was given
+const pending = new Set()
+export const settled = async () => { while (pending.size) await Promise.all(pending) }
 
 function search(oxide, sources) {
   const w = new Worker(`const { workerData: d, parentPort } = require("node:worker_threads")

@@ -11,6 +11,7 @@ import tailwindcss from "@tailwindcss/postcss"
 import { JSDOM } from "jsdom"
 import { build, createServer } from "vite"
 import vueloce, { cssCache } from "../src/index.mjs"
+import { settled } from "../src/cache.mjs"
 import { lineMap } from "../src/output.mjs"
 import { steps } from "./fixtures/steps.mjs"
 
@@ -157,6 +158,7 @@ test("CSS is only made again when a class changed, and is always right", async (
     const count = {}
     // As in a new process: Tailwind keeps things in memory by the time of a file
     await run(dir, [vuePlugin()], { css: { postcss: { plugins: kept ? cssCache(() => [tailwindcss({ optimize: false })], { root: dir, cache: cache(dir), count }) : [tailwindcss({ optimize: false })] } }, build: { outDir: kept ? "a" : "b" } })
+    await settled()
     const out = Object.entries(tree(join(dir, kept ? "a" : "b"))).find(([n]) => n.endsWith(".css"))[1]
     return [out, count]
   }
@@ -177,6 +179,22 @@ test("CSS is only made again when a class changed, and is always right", async (
     assert.equal(count.made, made, `${name}: made ${count.made}`)
   }
   assert.match((await css(true))[0], /url\(/)
+})
+
+test("two files with Tailwind are both kept", async () => {
+  const css = '@import "tailwindcss" source(none);\n'
+  const dir = project({ "main.js": 'import "./a.css"\nimport "./b.css"\nexport default 1\n', "a.css": css + '@source "./a.html";\n', "b.css": css + '@source "./b.html";\n', "a.html": '<p class="mt-[11px]">', "b.html": '<p class="mb-[22px]">' }, null)
+  const once = async kept => {
+    const count = {}, plugins = [tailwindcss({ optimize: false })]
+    await run(dir, [], { css: { postcss: { plugins: kept ? cssCache(() => plugins, { root: dir, cache: cache(dir), count }) : plugins } } })
+    await settled()
+    return [Object.entries(tree(join(dir, "out"))).find(([n]) => n.endsWith(".css"))[1], count]
+  }
+  const [plain] = await once(false), [first, a] = await once(true), [again, b] = await once(true)
+  assert.deepEqual([a.made, b.kept], [2, 2])
+  assert.equal(first, plain)
+  assert.equal(again, plain)
+  assert.match(plain, /11px[^]*22px|22px[^]*11px/)
 })
 
 test("damaged components are refused or compiled, and never stop the program", () => {

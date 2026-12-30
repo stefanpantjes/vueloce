@@ -4,7 +4,7 @@ import { createRequire } from "node:module"
 import { availableParallelism } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
-import { cachedHook, lazyCompiler, settings } from "./cache.mjs"
+import { cachedHook, lazyCompiler, settings, settled } from "./cache.mjs"
 import { hot, lineMap } from "./output.mjs"
 import { worker } from "./worker.mjs"
 
@@ -12,6 +12,9 @@ export { cssCache } from "./cache.mjs"
 
 /** The versions of Vue of which the output was compared with that of Vue's own compiler. */
 export const TESTED = { from: [3, 5, 40], before: [3, 6, 0] }
+
+// Always left to Vue, so there is no need to ask
+const NEVER = /<script\b[^>]*\bsetup\b|<style\b/
 
 const program = fileURLToPath(new URL(`../bin/vueloce-${process.platform}-${process.arch}`, import.meta.url))
 
@@ -36,7 +39,7 @@ export default function vueloce(vue, options = {}) {
   const hook = vue.transform.handler ? vue.transform : { handler: vue.transform }
   const transform = hook.handler
   const handler = async function (code, id, ...rest) {
-    if (id.endsWith(".vue") && state.on && !rest[0]?.ssr && !ask.leaves(code)) {
+    if (id.endsWith(".vue") && state.on && !rest[0]?.ssr && !NEVER.test(code) && !ask.leaves(code)) {
       workers ??= Array.from({ length: Math.min(4, availableParallelism()) }, () => worker(program, ask.keep ? ["preserve"] : []))
       const js = await workers.reduce((a, b) => b.busy < a.busy ? b : a).ask(JSON.stringify([id, ask.custom(code), code])).catch(e => {
         if (state.on) this.warn(`${e.message}. The Vue plugin does the rest`)
@@ -64,9 +67,11 @@ export default function vueloce(vue, options = {}) {
     state.on = !why
     if (why) c.logger.info(`vueloce: ${why}, so the Vue plugin compiles all components`)
   }
-  vue.closeBundle = function (...a) {
+  vue.closeBundle = async function (...a) {
     workers?.forEach(w => w.stop())
     workers = undefined
+    // Vite can stop the process right behind this
+    await settled()
     return closeBundle?.apply(this, a)
   }
   return vue
